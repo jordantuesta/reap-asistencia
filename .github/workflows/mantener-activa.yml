@@ -1,0 +1,42 @@
+name: Mantener activa la base de datos
+
+# El plan gratuito de Supabase pausa los proyectos con poca actividad en 7 días.
+# Esta tarea hace unas pocas lecturas al día para que el demo no se pause. Solo lee: no cambia datos.
+# Al pasar a la cuenta de REAP con plan Pro (no se pausa), borrar este archivo.
+# GitHub desactiva las tareas programadas de un repositorio público tras 60 días sin cambios en él.
+
+on:
+  schedule:
+    - cron: '17 13 * * *' # 8:17 a. m. de Lima
+    - cron: '43 22 * * *' # 5:43 p. m. de Lima
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mantener-activa.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  visita:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Leer la base de datos
+        shell: bash
+        run: |
+          set -euo pipefail
+          # URL y clave publicable (pública por diseño), las mismas del sitio
+          URL=$(grep '^VITE_SUPABASE_URL=' .env.production | cut -d= -f2- | tr -d '\r')
+          CLAVE=$(grep '^VITE_SUPABASE_ANON_KEY=' .env.production | cut -d= -f2- | tr -d '\r')
+          pedir() { curl --silent --show-error --fail --max-time 30 --retry 4 --retry-delay 20 --retry-all-errors -H "apikey: $CLAVE" "$@"; }
+          for i in 1 2 3; do
+            R=$(pedir "$URL/rest/v1/empresas?select=id")
+            echo "$R" | grep -q '"id"' || { echo "Respuesta inesperada de la base de datos"; exit 1; }
+            # DNI que no existe: solo hace trabajar a la función, devuelve null
+            pedir -o /dev/null -X POST -H 'Content-Type: application/json' \
+              -d '{"p_empresa":"a0000000-0000-4000-8000-000000000001","p_dni":"00000000"}' "$URL/rest/v1/rpc/app_perfil"
+            echo "lectura $i: bien"
+            sleep 5
+          done
