@@ -295,6 +295,7 @@ export interface Ubicacion {
 }
 
 export interface SolicitudMarca {
+  id?: string;                 // lo crea el celular: reenviar la misma marca no la duplica
   trabajador_id: string;
   captura: CapturaFacial;
   dispositivo_id: string;
@@ -308,6 +309,7 @@ export interface ResultadoMarca {
   ok: boolean;
   motivo?: TipoAlerta | 'jornada_completa' | 'sin_rostro' | 'en_cola';
   mensaje: string;
+  repetido?: boolean;          // la marca ya estaba registrada (llegó dos veces)
   marcacion?: Marcacion;
   similitud?: number;
   distancia_m?: number | null;

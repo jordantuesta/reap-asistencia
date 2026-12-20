@@ -2,12 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ClipboardList, CloudOff, Coffee, FileSignature, HardHat, Loader2, LogIn, LogOut, MapPin, Navigation, ShieldAlert, Users, UtensilsCrossed, XCircle } from 'lucide-react';
 import type { Pestana } from './AppTrabajador';
 import { api } from '../lib/api';
+import type { MarcaRechazada } from '../lib/api/tipos';
 import type { CapturaFacial, PerfilTrabajador, ResultadoMarca, TipoMarca, Ubicacion } from '../lib/types';
 import { NOMBRE_MARCA, SECUENCIA } from '../lib/types';
 import { distanciaM, ErrorUbicacion, obtenerUbicacion, seguirUbicacion, textoDistancia } from '../lib/geo';
 import { resumirDia, siguienteMarca } from '../lib/horas';
 import { duracion, fechaLarga, fechaLima, horaLima, horaSegLima, mayus, saludo } from '../lib/tiempo';
-import { idDispositivo, nombreCorto, pct } from '../lib/util';
+import { idDispositivo, nombreCorto, pct, uuid } from '../lib/util';
 import { Boton, FotoEvidencia } from '../ui/comunes';
 import CamaraFacial from '../ui/CamaraFacial';
 
@@ -34,10 +35,15 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
   const [errUbic, setErrUbic] = useState<string | null>(null);
   const [flujo, setFlujo] = useState<Flujo>({ paso: 'nada' });
   const [pendientes, setPendientes] = useState(0);
+  const [rechazadas, setRechazadas] = useState<MarcaRechazada[]>([]);
 
   useEffect(() => { const id = setInterval(() => setAhora(new Date()), 1000); return () => clearInterval(id); }, []);
   useEffect(() => seguirUbicacion((u) => { setUbic(u); setErrUbic(null); }, (e) => setErrUbic(e.message)), []);
-  useEffect(() => { api.pendientesSinConexion().then(setPendientes).catch(() => {}); }, [flujo.paso]);
+  // Lo guardado sin señal: cuántas marcas faltan enviar y cuáles no aceptó el servidor (se avisan fijo, no con un aviso que se va)
+  useEffect(() => {
+    api.pendientesSinConexion().then(setPendientes).catch(() => {});
+    api.marcasRechazadas(t.id).then(setRechazadas).catch(() => {});
+  }, [flujo.paso, perfil, t.id]);
 
   const marcasHoy = perfil.marcas_hoy;
   const siguiente = siguienteMarca(marcasHoy);
@@ -78,6 +84,7 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
     try { ubicSubida = await obtenerUbicacion({ maxEdadMs: 3000, timeoutMs: 6000 }); } catch { ubicSubida = null; }
     try {
       const r = await api.marcar({
+        id: uuid(),   // creado al tomar la foto: si se reenvía, la base la reconoce
         trabajador_id: t.id, captura: c, dispositivo_id: idDispositivo(), hora_dispositivo: horaDispositivo,
         ubic_captura: ubicCaptura, ubic_subida: ubicSubida, sin_conexion: false,
       });
@@ -155,6 +162,15 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
             </div>
           )}
         </div>
+
+        {rechazadas.map((m) => (
+          <div key={m.id} className="rounded-2xl bg-red-50 p-4 ring-1 ring-red-200" role="alert">
+            <p className="flex items-center gap-1.5 text-sm font-bold text-red-700"><AlertTriangle size={16} /> Una marca guardada sin señal no se registró</p>
+            <p className="mt-1 text-sm text-red-700">La tomaste el {fechaLarga(fechaLima(m.hora_dispositivo))} a las {horaLima(m.hora_dispositivo)}. Motivo: {m.rechazo}</p>
+            <p className="mt-1 text-xs text-red-600">Si te corresponde, avisa a RR. HH. para que la revise.</p>
+            <Boton variante="secundario" className="mt-2 px-3 py-1.5 text-xs" onClick={() => void api.descartarMarcaRechazada(m.id).then(() => setRechazadas((x) => x.filter((y) => y.id !== m.id)))}>Entendido</Boton>
+          </div>
+        ))}
 
         {pideAvance && (
           <button onClick={onRegistrarAvance} className="flex w-full items-center gap-3 rounded-2xl bg-white p-4 text-left shadow-sm ring-2 ring-ambar-300">

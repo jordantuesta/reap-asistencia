@@ -169,6 +169,8 @@ export function crearApiLocal(): Api {
     async avancesPendientes() { return []; },
     async descartarAvancePendiente() { /* en modo local no hay cola */ },
 
+    async marcasRechazadas() { return []; },
+    async descartarMarcaRechazada() { /* en modo local no hay cola */ },
     async pendientesSinConexion() { return 0; },
     async enviarPendientes() { return 0; },
 

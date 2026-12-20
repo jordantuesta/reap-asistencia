@@ -5,6 +5,9 @@ import type {
 
 export interface ResultadoSimple { ok: boolean; mensaje: string; }
 
+/** Marca guardada sin señal que el servidor no aceptó (por ejemplo, el rostro no coincidió). */
+export interface MarcaRechazada { id: string; hora_dispositivo: string; rechazo: string; }
+
 export interface SolicitudFirma {
   trabajador_id: string;
   adenda_id: string;
@@ -31,6 +34,8 @@ export interface Api {
    *  `rechazo` = el servidor dijo que no son válidos: no se reenvían solos, el trabajador los corrige o descarta. */
   avancesPendientes(trabajadorId: string): Promise<(SolicitudAvance & { rechazo?: string })[]>;
   descartarAvancePendiente(id: string): Promise<void>;
+  marcasRechazadas(trabajadorId: string): Promise<MarcaRechazada[]>;
+  descartarMarcaRechazada(id: string): Promise<void>;
   pendientesSinConexion(): Promise<number>;
   enviarPendientes(): Promise<number>;
 

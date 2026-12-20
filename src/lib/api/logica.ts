@@ -26,6 +26,12 @@ export function procesarMarca(db: BaseLocal, req: SolicitudMarca): { res: Result
   const alertas: Alerta[] = [];
   if (!t || !t.activo) return { res: { ok: false, mensaje: 'Trabajador no encontrado o inactivo.' }, alertas };
   if (!t.embedding) return { res: { ok: false, motivo: 'sin_rostro', mensaje: 'Primero debes registrar tu rostro.' }, alertas };
+  // La misma marca enviada dos veces se devuelve tal cual (igual que app_marcar)
+  const previa = req.id ? db.marcaciones.find((m) => m.id === req.id) : undefined;
+  if (previa) {
+    if (previa.trabajador_id !== t.id) return { res: { ok: false, mensaje: 'Esta marca no corresponde a este trabajador.' }, alertas };
+    return { res: { ok: true, repetido: true, marcacion: previa, similitud: previa.similitud ?? undefined, distancia_m: previa.distancia_m, dentro_obra: previa.dentro_obra, mensaje: `${NOMBRE_MARCA[previa.tipo]} registrada a las ${horaLima(previa.hora_marca)}.` }, alertas };
+  }
 
   const ahora = new Date().toISOString();
   const horaMarca = req.sin_conexion ? req.hora_dispositivo : ahora;
@@ -78,7 +84,7 @@ export function procesarMarca(db: BaseLocal, req: SolicitudMarca): { res: Result
   if (req.sin_conexion) obs.push('Marcada sin conexión: se usó la hora del celular');
 
   const m: Marcacion = {
-    id: uuid(), trabajador_id: t.id, empresa_id: t.empresa_id, obra_id: obra?.id ?? null, tipo,
+    id: req.id || uuid(), trabajador_id: t.id, empresa_id: t.empresa_id, obra_id: obra?.id ?? null, tipo,
     hora_marca: horaMarca, hora_servidor: ahora, hora_dispositivo: req.hora_dispositivo,
     lat_captura: u?.lat ?? null, lng_captura: u?.lng ?? null, prec_captura: u?.precision ?? null,
     lat_subida: req.ubic_subida?.lat ?? u?.lat ?? null, lng_subida: req.ubic_subida?.lng ?? u?.lng ?? null, prec_subida: req.ubic_subida?.precision ?? u?.precision ?? null,

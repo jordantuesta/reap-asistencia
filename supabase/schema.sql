@@ -269,12 +269,17 @@ begin
 end;
 $$;
 
+-- La versión anterior (sin p_id) se reemplaza: con las dos, la API no sabría cuál usar.
+drop function if exists public.app_marcar(uuid, jsonb, double precision, double precision, boolean, text, text, timestamptz,
+  double precision, double precision, double precision, double precision, double precision, double precision, boolean);
+
+-- p_id lo crea el celular: reenviar la misma marca devuelve la ya registrada (no la duplica ni la vuelve la siguiente).
 create or replace function public.app_marcar(
   p_trabajador uuid, p_embedding jsonb, p_real double precision, p_vida double precision, p_reto boolean,
   p_foto text, p_dispositivo text, p_hora_dispositivo timestamptz,
   p_lat_cap double precision, p_lng_cap double precision, p_prec_cap double precision,
   p_lat_sub double precision, p_lng_sub double precision, p_prec_sub double precision,
-  p_sin_conexion boolean
+  p_sin_conexion boolean, p_id uuid default null
 )
 returns jsonb
 language plpgsql security definer set search_path = public
@@ -301,6 +306,22 @@ declare
   v_obs text[] := '{}';
   v_disp boolean;
 begin
+  if p_id is not null then
+    select * into m from public.marcaciones where id = p_id;
+    if found then
+      if m.trabajador_id is distinct from p_trabajador then
+        return jsonb_build_object('ok', false, 'mensaje', 'Esta marca no corresponde a este trabajador.');
+      end if;
+      return jsonb_build_object(
+        'ok', true, 'repetido', true, 'marcacion', to_jsonb(m), 'similitud', m.similitud, 'distancia_m', m.distancia_m,
+        'dentro_obra', m.dentro_obra,
+        'mensaje', format('%s registrada a las %s.',
+          case m.tipo when 'entrada' then 'Entrada' when 'salida_refrigerio' then 'Salida a refrigerio'
+                      when 'regreso_refrigerio' then 'Regreso de refrigerio' else 'Salida' end,
+          to_char(m.hora_marca at time zone 'America/Lima', 'HH24:MI')));
+    end if;
+  end if;
+
   select * into t from public.trabajadores where id = p_trabajador and activo;
   if not found then return jsonb_build_object('ok', false, 'mensaje', 'Trabajador no encontrado o inactivo.'); end if;
   if t.embedding is null then return jsonb_build_object('ok', false, 'motivo', 'sin_rostro', 'mensaje', 'Primero debes registrar tu rostro.'); end if;
@@ -336,9 +357,10 @@ begin
   -- 1) Prueba de vida
   v_vida := least(coalesce(p_vida, 0), coalesce(p_real, 0));
   if not coalesce(p_reto, false) or v_vida < v_umbral_vida then
-    insert into public.alertas (trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
-    values (t.id, t.empresa_id, t.obra_id, 'prueba_vida', v_hora, p_foto, p_lat_cap, p_lng_cap, null,
-            'No superó la prueba de vida (posible foto o pantalla frente a la cámara).');
+    insert into public.alertas (id, trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
+    values (coalesce(md5(p_id::text || ':prueba_vida')::uuid, gen_random_uuid()), t.id, t.empresa_id, t.obra_id, 'prueba_vida', v_hora, p_foto, p_lat_cap, p_lng_cap, null,
+            'No superó la prueba de vida (posible foto o pantalla frente a la cámara).')
+    on conflict (id) do nothing;
     return jsonb_build_object('ok', false, 'motivo', 'prueba_vida',
       'mensaje', 'No pudimos confirmar que eres una persona real frente a la cámara. Intenta de nuevo con buena luz.');
   end if;
@@ -347,9 +369,10 @@ begin
   emb := vector_desde_json(p_embedding);
   v_sim := similitud_facial(emb, t.embedding);
   if v_sim < v_umbral then
-    insert into public.alertas (trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
-    values (t.id, t.empresa_id, t.obra_id, 'rostro_no_coincide', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
-            format('Se intentó registrar %s con un rostro distinto al registrado (similitud %s%%).', v_art, round(v_sim * 100)));
+    insert into public.alertas (id, trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
+    values (coalesce(md5(p_id::text || ':rostro_no_coincide')::uuid, gen_random_uuid()), t.id, t.empresa_id, t.obra_id, 'rostro_no_coincide', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
+            format('Se intentó registrar %s con un rostro distinto al registrado (similitud %s%%).', v_art, round(v_sim * 100)))
+    on conflict (id) do nothing;
     return jsonb_build_object('ok', false, 'motivo', 'rostro_no_coincide', 'similitud', v_sim,
       'mensaje', 'El rostro no coincide con el trabajador registrado. Este intento quedó registrado.');
   end if;
@@ -360,39 +383,48 @@ begin
 
   -- 3) Geocerca
   if v_dentro = false and v_bloquear then
-    insert into public.alertas (trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
-    values (t.id, t.empresa_id, t.obra_id, 'fuera_de_obra', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
-            format('Intentó marcar a %s de %s. Marca bloqueada.', v_dist_txt, o.nombre));
+    insert into public.alertas (id, trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
+    values (coalesce(md5(p_id::text || ':fuera_de_obra')::uuid, gen_random_uuid()), t.id, t.empresa_id, t.obra_id, 'fuera_de_obra', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
+            format('Intentó marcar a %s de %s. Marca bloqueada.', v_dist_txt, o.nombre))
+    on conflict (id) do nothing;
     return jsonb_build_object('ok', false, 'motivo', 'fuera_de_obra', 'similitud', v_sim, 'distancia_m', v_dist, 'dentro_obra', false,
       'mensaje', format('Estás a %s de la obra. Debes estar dentro de %s m para marcar.', v_dist_txt, o.radio_m));
   end if;
   if v_dentro = false then
     v_obs := array_append(v_obs, 'Marcó fuera del radio de la obra');
-    insert into public.alertas (trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
-    values (t.id, t.empresa_id, t.obra_id, 'fuera_de_obra', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
-            format('Marcó %s a %s de %s.', v_art, v_dist_txt, o.nombre));
+    insert into public.alertas (id, trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
+    values (coalesce(md5(p_id::text || ':fuera_de_obra')::uuid, gen_random_uuid()), t.id, t.empresa_id, t.obra_id, 'fuera_de_obra', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
+            format('Marcó %s a %s de %s.', v_art, v_dist_txt, o.nombre))
+    on conflict (id) do nothing;
   end if;
   if p_lat_cap is null then v_obs := array_append(v_obs, 'Sin ubicación al tomar la foto'); end if;
 
   v_disp := t.dispositivo_id is not null and t.dispositivo_id is distinct from p_dispositivo;
   if v_disp then
     v_obs := array_append(v_obs, 'Marcó desde un celular distinto al registrado');
-    insert into public.alertas (trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
-    values (t.id, t.empresa_id, t.obra_id, 'dispositivo_distinto', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
-            'Marcó desde un celular distinto al registrado. El rostro sí coincidió.');
+    insert into public.alertas (id, trabajador_id, empresa_id, obra_id, tipo, fecha, foto, lat, lng, similitud, detalle)
+    values (coalesce(md5(p_id::text || ':dispositivo_distinto')::uuid, gen_random_uuid()), t.id, t.empresa_id, t.obra_id, 'dispositivo_distinto', v_hora, p_foto, p_lat_cap, p_lng_cap, v_sim,
+            'Marcó desde un celular distinto al registrado. El rostro sí coincidió.')
+    on conflict (id) do nothing;
   end if;
   if coalesce(p_sin_conexion, false) then v_obs := array_append(v_obs, 'Marcada sin conexión: se usó la hora del celular'); end if;
 
   insert into public.marcaciones (
-    trabajador_id, empresa_id, obra_id, tipo, hora_marca, hora_servidor, hora_dispositivo,
+    id, trabajador_id, empresa_id, obra_id, tipo, hora_marca, hora_servidor, hora_dispositivo,
     lat_captura, lng_captura, prec_captura, lat_subida, lng_subida, prec_subida,
     distancia_m, dentro_obra, similitud, vida, foto, dispositivo_id, dispositivo_distinto, sin_conexion, estado, observaciones
   ) values (
-    t.id, t.empresa_id, o.id, v_tipo, v_hora, now(), coalesce(p_hora_dispositivo, now()),
+    coalesce(p_id, gen_random_uuid()), t.id, t.empresa_id, o.id, v_tipo, v_hora, now(), coalesce(p_hora_dispositivo, now()),
     p_lat_cap, p_lng_cap, p_prec_cap, coalesce(p_lat_sub, p_lat_cap), coalesce(p_lng_sub, p_lng_cap), coalesce(p_prec_sub, p_prec_cap),
     v_dist, v_dentro, v_sim, round(v_vida::numeric, 2), p_foto, p_dispositivo, v_disp, coalesce(p_sin_conexion, false),
     case when cardinality(v_obs) > 0 then 'observada' else 'valida' end, v_obs
-  ) returning * into m;
+  ) on conflict (id) do nothing
+  returning * into m;
+  if not found then   -- el mismo envío llegó dos veces a la vez: se devuelve el que entró
+    select * into m from public.marcaciones where id = p_id;
+    return jsonb_build_object('ok', true, 'repetido', true, 'marcacion', to_jsonb(m), 'similitud', m.similitud,
+      'distancia_m', m.distancia_m, 'dentro_obra', m.dentro_obra, 'mensaje', 'La marca ya estaba registrada.');
+  end if;
 
   return jsonb_build_object(
     'ok', true, 'marcacion', to_jsonb(m), 'similitud', v_sim, 'distancia_m', v_dist, 'dentro_obra', v_dentro,
@@ -514,7 +546,7 @@ $$;
 grant execute on function public.app_perfil(uuid, text) to anon, authenticated;
 grant execute on function public.app_enrolar(uuid, text, jsonb, text, text) to anon, authenticated;
 grant execute on function public.app_marcar(uuid, jsonb, double precision, double precision, boolean, text, text, timestamptz,
-  double precision, double precision, double precision, double precision, double precision, double precision, boolean) to anon, authenticated;
+  double precision, double precision, double precision, double precision, double precision, double precision, boolean, uuid) to anon, authenticated;
 grant execute on function public.app_historial(uuid, date) to anon, authenticated;
 grant execute on function public.app_ver_adenda(uuid, uuid) to anon, authenticated;
 grant execute on function public.app_firmar_adenda(uuid, uuid, jsonb, double precision, double precision, boolean, text,

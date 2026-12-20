@@ -4,23 +4,30 @@
 // - Si no hay señal, la marca se guarda en el celular y se envía sola al volver la conexión.
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { del, get, set } from 'idb-keyval';
-import type { Api, SolicitudFirma } from './tipos';
+import type { Api, MarcaRechazada, SolicitudFirma } from './tipos';
 import type {
   Adenda, AprobacionHE, Alerta, Avance, Config, Contrato, Empresa, EventoTiempoReal, Marcacion, Obra, PerfilTrabajador,
-  ResultadoAvance, ResultadoMarca, Snapshot, SolicitudAvance, SolicitudMarca, Trabajador,
+  ResultadoAvance, ResultadoMarca, Snapshot, SolicitudAvance, SolicitudMarca, Trabajador, Ubicacion,
 } from '../types';
 import { CONFIG_INICIAL } from '../types';
 import { generarDemo } from '../seed';
 import { fechaLima, isoDesdeLima } from '../tiempo';
 import { codigoAlta, uuid } from '../util';
 import { obtenerUbicacion } from '../geo';
-import { comoEmisor, conLimite, esRechazoPorDatos, guardarEnCola, leerCola as leerColaAvances, marcarRechazo, quitarDeCola, sumarIntento } from './colaAvances';
+import { conLimite, crearCola, esRechazoPorDatos, sinSenal, textoError, type EnCola } from './cola';
 
 const COLUMNAS_TRABAJADOR =
   'id,empresa_id,dni,nombres,apellidos,cargo,telefono,obra_id,pareja_id,remuneracion,codigo_alta,enrolado_at,tiene_rostro,foto_enrolamiento,dispositivo_id,consentimiento_at,activo,demo';
 
-const CLAVE_COLA = 'reap-cola-marcas';
+type MarcaConId = SolicitudMarca & { id: string };
+
+// Cola de marcas. Las guardadas por la versión anterior de la app ({ id, req }) se leen igual.
+const colaMarcas = crearCola<MarcaConId>('reap-cola-marcas', (x) => {
+  const v = x as EnCola<MarcaConId> & { id?: string };
+  if (typeof v.intentos === 'number') return v;
+  return { req: { ...v.req, id: v.req.id || v.id!, sin_conexion: true }, intentos: 0 };
+});
+const colaAvances = crearCola<SolicitudAvance>('reap-cola-avances');
 
 function dataUrlABlob(dataUrl: string): Blob {
   const [cab, b64] = dataUrl.split(',');
@@ -31,13 +38,6 @@ function dataUrlABlob(dataUrl: string): Blob {
   return new Blob([arr], { type: mime });
 }
 
-function esErrorDeRed(e: unknown): boolean {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
-  const msg = String((e as { message?: string })?.message || e || '');
-  return /Failed to fetch|NetworkError|Load failed|network|fetch/i.test(msg);
-}
-
-interface MarcaEnCola { id: string; req: SolicitudMarca; }
 
 export function crearApiSupabase(url: string, clave: string): Api {
   const sb: SupabaseClient = createClient(url, clave, { auth: { persistSession: true, storageKey: 'reap-sesion-admin' } });
@@ -70,12 +70,16 @@ export function crearApiSupabase(url: string, clave: string): Api {
     return out;
   }
 
-  async function leerCola(): Promise<MarcaEnCola[]> { return ((await get(CLAVE_COLA)) as MarcaEnCola[] | undefined) || []; }
-  async function guardarCola(c: MarcaEnCola[]) { if (c.length) await set(CLAVE_COLA, c); else await del(CLAVE_COLA); }
 
-  async function enviarMarca(req: SolicitudMarca): Promise<ResultadoMarca> {
-    const foto = req.captura.foto.startsWith('data:') ? await subirFoto('marcas', req.captura.foto) : req.captura.foto;
-    const r = await rpc<ResultadoMarca>('app_marcar', {
+
+  async function enviarMarca(req: MarcaConId): Promise<ResultadoMarca> {
+    let foto = req.captura.foto;
+    if (foto.startsWith('data:')) {
+      const ruta = `marcas/${fechaLima(req.hora_dispositivo)}/${req.id}.jpg`;   // ruta fija: reenviar no duplica la foto
+      await subirFotoEn(ruta, foto);
+      foto = ruta;
+    }
+    return conLimite(rpc<ResultadoMarca>('app_marcar', {
       p_trabajador: req.trabajador_id,
       p_embedding: req.captura.embedding,
       p_real: req.captura.real,
@@ -91,8 +95,8 @@ export function crearApiSupabase(url: string, clave: string): Api {
       p_lng_sub: req.ubic_subida?.lng ?? null,
       p_prec_sub: req.ubic_subida?.precision ?? null,
       p_sin_conexion: req.sin_conexion,
-    });
-    return r;
+      p_id: req.id,
+    }), 25000);
   }
 
   async function subirFotoEn(ruta: string, dataUrl: string) {
@@ -119,25 +123,19 @@ export function crearApiSupabase(url: string, clave: string): Api {
     }), 25000);
   }
 
-  /** Envía los avances guardados en el celular. Devuelve cuántos llegaron. */
-  function enviarAvancesEnCola(): Promise<number> {
-    return comoEmisor(async () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
-      let enviados = 0;
-      for (const item of await leerColaAvances()) {
-        if (item.rechazo) continue;
-        try {
-          const r = await enviarAvance(item.req, true);
-          if (r.ok) { await quitarDeCola(item.req.id); enviados++; }
-          else await marcarRechazo(item.req.id, r.mensaje);
-        } catch (e) {
-          if (esRechazoPorDatos(e)) await marcarRechazo(item.req.id, 'El servidor no aceptó este avance: ' + String((e as Error).message || e));
-          else { await sumarIntento(item.req.id); break; }   // sin señal o servidor caído: se reintenta después
-        }
+  /** Envía las marcas guardadas en el celular, con la hora en que se tomaron. Devuelve cuántas llegaron. */
+  function enviarMarcasEnCola(): Promise<number> {
+    let ubicSubida: Ubicacion | null | undefined;   // dónde está el celular al subirlas (se pide una sola vez)
+    return colaMarcas.enviar(async (req) => {
+      if (ubicSubida === undefined) {
+        try { ubicSubida = await obtenerUbicacion({ maxEdadMs: 60000, timeoutMs: 8000 }); } catch { ubicSubida = null; }
       }
-      return enviados;
+      return enviarMarca({ ...req, ubic_subida: ubicSubida, sin_conexion: true });
     });
   }
+
+  /** Envía los avances guardados en el celular. Devuelve cuántos llegaron. */
+  const enviarAvancesEnCola = () => colaAvances.enviar((req) => enviarAvance(req, true));
 
   const api: Api = {
     modo: 'supabase',
@@ -159,64 +157,80 @@ export function crearApiSupabase(url: string, clave: string): Api {
       return rpc('app_enrolar', { p_trabajador: trabajadorId, p_codigo: codigo.trim(), p_embedding: captura.embedding, p_foto: foto, p_dispositivo: dispositivoId });
     },
 
-    async marcar(req) {
-      try {
-        return await enviarMarca(req);
-      } catch (e) {
-        if (!esErrorDeRed(e)) throw e;
-        const c = await leerCola();
-        c.push({ id: uuid(), req: { ...req, sin_conexion: true } });
-        await guardarCola(c);
-        return { ok: false, motivo: 'en_cola', mensaje: 'Sin conexión: tu marca quedó guardada en el celular y se enviará sola cuando vuelva la señal.' };
-      }
-    },
-
-    async registrarAvance(req) {
-      await guardarEnCola(req);   // primero en el celular
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        return { ok: true, en_cola: true, mensaje: 'Sin señal: tu avance quedó guardado en el celular y se enviará solo cuando vuelva la conexión.' };
+    async marcar(solicitud) {
+      const req: MarcaConId = { ...solicitud, id: solicitud.id || uuid() };
+      // Primero en el celular. Si desde la cola sale después, va como «sin conexión»: cuenta la hora en que se tomó.
+      let guardada = true;
+      try { await colaMarcas.guardar({ ...req, sin_conexion: true }, true); } catch { guardada = false; }
+      const enCola = (mensaje: string): ResultadoMarca => guardada
+        ? { ok: false, motivo: 'en_cola', mensaje }
+        : { ok: false, mensaje: 'No hay conexión con el servidor y el celular no pudo guardar la marca. Vuelve a intentarlo en un momento.' };
+      if (sinSenal()) {
+        if (guardada) await colaMarcas.soltar(req.id).catch(() => {});
+        return enCola('Sin señal: tu marca quedó guardada en el celular y se enviará sola cuando vuelva la conexión.');
       }
       try {
-        const r = await enviarAvance(req, false);
-        await quitarDeCola(req.id);   // llegó, o el servidor dijo que no es válido (el formulario muestra el motivo)
+        const r = await enviarMarca(req);
+        if (guardada) await colaMarcas.quitar(req.id).catch(() => {});   // el servidor respondió: el resultado se ve en pantalla
         return r;
       } catch (e) {
         if (esRechazoPorDatos(e)) {
-          await quitarDeCola(req.id);
-          return { ok: false, mensaje: 'El servidor no aceptó el avance: ' + String((e as Error).message || e) };
+          if (guardada) await colaMarcas.quitar(req.id).catch(() => {});
+          return { ok: false, mensaje: 'El servidor no aceptó la marca: ' + textoError(e) };
         }
-        return { ok: true, en_cola: true, mensaje: 'No hubo respuesta del servidor: tu avance quedó guardado en el celular y se enviará solo.' };
+        if (guardada) await colaMarcas.soltar(req.id).catch(() => {});
+        return enCola('No hubo respuesta del servidor: tu marca quedó guardada en el celular y se enviará sola.');
+      }
+    },
+
+    async marcasRechazadas(trabajadorId) {
+      return (await colaMarcas.leer())
+        .filter((x) => x.rechazo && x.req.trabajador_id === trabajadorId)
+        .map((x): MarcaRechazada => ({ id: x.req.id, hora_dispositivo: x.req.hora_dispositivo, rechazo: x.rechazo! }));
+    },
+
+    async descartarMarcaRechazada(id) { await colaMarcas.quitar(id); },
+
+    async registrarAvance(req) {
+      let guardado = true;
+      try { await colaAvances.guardar(req, true); } catch { guardado = false; }   // primero en el celular
+      const enCola = (mensaje: string): ResultadoAvance => guardado
+        ? { ok: true, en_cola: true, mensaje }
+        : { ok: false, mensaje: 'No hay conexión con el servidor y el celular no pudo guardar el avance. Vuelve a intentarlo en un momento.' };
+      if (sinSenal()) {
+        if (guardado) await colaAvances.soltar(req.id).catch(() => {});
+        return enCola('Sin señal: tu avance quedó guardado en el celular y se enviará solo cuando vuelva la conexión.');
+      }
+      try {
+        const r = await enviarAvance(req, false);
+        if (guardado) await colaAvances.quitar(req.id).catch(() => {});   // llegó, o el servidor dijo que no es válido (el formulario muestra el motivo)
+        return r;
+      } catch (e) {
+        if (esRechazoPorDatos(e)) {
+          if (guardado) await colaAvances.quitar(req.id).catch(() => {});
+          return { ok: false, mensaje: 'El servidor no aceptó el avance: ' + textoError(e) };
+        }
+        if (guardado) await colaAvances.soltar(req.id).catch(() => {});
+        return enCola('No hubo respuesta del servidor: tu avance quedó guardado en el celular y se enviará solo.');
       }
     },
 
     async avancesPendientes(trabajadorId) {
-      return (await leerColaAvances()).filter((x) => x.req.trabajador_id === trabajadorId).map((x) => ({ ...x.req, rechazo: x.rechazo }));
+      return (await colaAvances.leer()).filter((x) => x.req.trabajador_id === trabajadorId).map((x) => ({ ...x.req, rechazo: x.rechazo }));
     },
 
-    async descartarAvancePendiente(id) { await quitarDeCola(id); },
+    async descartarAvancePendiente(id) { await colaAvances.quitar(id); },
 
     async pendientesSinConexion() {
-      return (await leerCola()).length + (await leerColaAvances()).filter((x) => !x.rechazo).length;
+      const [m, a] = await Promise.all([colaMarcas.leer(), colaAvances.leer()]);
+      return m.filter((x) => !x.rechazo).length + a.filter((x) => !x.rechazo).length;
     },
 
     async enviarPendientes() {
-      const c = await leerCola();
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
-      if (!c.length) return enviarAvancesEnCola();   // sin marcas pendientes: igual se envían los avances
-      let enviados = 0;
-      let ubicSubida = null;
-      try { ubicSubida = await obtenerUbicacion({ maxEdadMs: 60000, timeoutMs: 8000 }); } catch { /* se envía sin ubicación de subida */ }
-      const resto: MarcaEnCola[] = [];
-      for (const item of c) {
-        try {
-          await enviarMarca({ ...item.req, ubic_subida: ubicSubida, sin_conexion: true });
-          enviados++;
-        } catch (e) {
-          if (esErrorDeRed(e)) resto.push(item); // se reintenta luego; otros errores se descartan
-        }
-      }
-      await guardarCola(resto);
-      return enviados + (await enviarAvancesEnCola());
+      if (sinSenal()) return 0;
+      // Cada cola por su lado: si una no tiene nada (o se traba), la otra igual se envía
+      const [m, a] = await Promise.all([enviarMarcasEnCola().catch(() => 0), enviarAvancesEnCola().catch(() => 0)]);
+      return m + a;
     },
 
     async historial(trabajadorId, desde) {

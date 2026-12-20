@@ -2,6 +2,7 @@
 // Uso: node scripts/probar-sql.mjs
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync } from 'node:fs';
+import { execSync } from 'node:child_process';
 
 const db = new PGlite();
 const ok = (c, m) => { if (!c) { console.error('✗ ' + m); process.exitCode = 1; } else console.log('✓ ' + m); };
@@ -15,6 +16,11 @@ await db.exec(`
   alter table storage.objects enable row level security;
   create publication supabase_realtime;
 `);
+
+// Se parte de la base que ya está en Supabase (la del 20 de diciembre, commit 7eafaae): así se prueba también la actualización
+let previo = null;
+try { previo = execSync('git show 7eafaae:supabase/schema.sql', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { /* sin git */ }
+if (previo) { await db.exec(previo); ok(true, 'se parte de la base publicada el 20 de diciembre'); }
 
 const sql = readFileSync('supabase/schema.sql', 'utf8');
 await db.exec(sql);
@@ -84,6 +90,30 @@ await db.exec(`delete from marcaciones`);
 r = await marca(A2, { p_lat_cap: -12.13 });
 ok(!r.ok && r.motivo === 'fuera_de_obra', 'con bloqueo activado, fuera de obra no marca');
 await db.exec(`update configuracion set datos = '{}' where id = 1`);
+
+// Marcas con id del celular: lo que se reenvía desde la cola no se duplica
+await db.exec(`delete from marcaciones`);
+const ID_M = '22222222-3333-4444-8555-666666666661';
+r = await marca(A2, { p_id: ID_M });
+const rRep = await marca(A2, { p_id: ID_M, p_sin_conexion: true });
+const { rows: mRep } = await db.query('select id, tipo from marcaciones where trabajador_id = $1', [t.id]);
+ok(r.ok && rRep.ok && rRep.repetido && rRep.marcacion.id === ID_M && mRep.length === 1 && mRep[0].tipo === 'entrada',
+  'la misma marca enviada dos veces queda una sola vez (no se vuelve «salida a refrigerio»)');
+r = await rpc('app_marcar', {
+  p_trabajador: '00000000-0000-4000-8000-0000000000aa', p_embedding: JSON.stringify(A2), p_real: 0.8, p_vida: 0.8, p_reto: true,
+  p_foto: 'm.jpg', p_dispositivo: 'cel-9', p_hora_dispositivo: new Date().toISOString(), p_lat_cap: null, p_lng_cap: null, p_prec_cap: null,
+  p_lat_sub: null, p_lng_sub: null, p_prec_sub: null, p_sin_conexion: false, p_id: ID_M,
+});
+ok(!r.ok, 'otro trabajador no puede usar el id de una marca ajena');
+const alertasAntes = (await db.query(`select count(*)::int n from alertas where tipo = 'prueba_vida'`)).rows[0].n;
+await marca(A2, { p_id: '22222222-3333-4444-8555-666666666662', p_reto: false });
+r = await marca(A2, { p_id: '22222222-3333-4444-8555-666666666662', p_reto: false });
+const alertasDespues = (await db.query(`select count(*)::int n from alertas where tipo = 'prueba_vida'`)).rows[0].n;
+ok(!r.ok && r.motivo === 'prueba_vida' && alertasDespues - alertasAntes === 1, 'un intento fallido reenviado deja una sola alerta');
+r = await marca(A2);
+ok(r.ok && r.marcacion.tipo === 'salida_refrigerio', 'sin id (la versión anterior de la app) sigue funcionando');
+const { rows: [fn] } = await db.query(`select count(*)::int n from pg_proc where proname = 'app_marcar'`);
+ok(fn.n === 1, 'queda una sola versión de app_marcar (la API no se confunde)');
 
 r = await rpc('app_historial', { p_trabajador: t.id, p_desde: '2020-01-01' });
 ok(Array.isArray(r.marcas) && Array.isArray(r.aprobaciones), 'app_historial');
