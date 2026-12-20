@@ -36,6 +36,8 @@ export interface Api {
   descartarAvancePendiente(id: string): Promise<void>;
   marcasRechazadas(trabajadorId: string): Promise<MarcaRechazada[]>;
   descartarMarcaRechazada(id: string): Promise<void>;
+  /** Borra del celular los datos guardados del trabajador (al salir). Las marcas por enviar se quedan. */
+  olvidarPerfilGuardado(): Promise<void>;
   pendientesSinConexion(): Promise<number>;
   enviarPendientes(): Promise<number>;
 

@@ -39,6 +39,7 @@ export function cargarMotor(): Promise<Human> {
     };
     const human = new H.Human(config as never);
     await human.load();
+    void guardarModelosEnCelular();
     await human.warmup();
     estado = 'listo';
     return human;
@@ -48,6 +49,21 @@ export function cargarMotor(): Promise<Human> {
     throw e;
   });
   return motor;
+}
+
+/** Deja los modelos en la caché del celular desde la primera vez (la app sola los guarda recién desde la segunda),
+ *  para poder marcar sin señal. Usa la misma caché que el service worker (vite.config.ts). */
+async function guardarModelosEnCelular() {
+  if (typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open('reap-modelos-faciales');
+    for (const n of ['blazeface', 'facemesh', 'iris', 'faceres', 'antispoof', 'liveness']) {
+      for (const ext of ['json', 'bin']) {
+        const url = new URL(`models/${n}.${ext}`, document.baseURI).href;
+        if (!(await cache.match(url))) await cache.add(url).catch(() => {});
+      }
+    }
+  } catch { /* sin caché disponible: se guardarán al abrir la app otra vez */ }
 }
 
 /** Descarga los modelos en segundo plano (para que la cámara abra rápido después). */

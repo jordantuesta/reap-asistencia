@@ -143,6 +143,7 @@ export interface Marcacion {
   estado: EstadoMarca;
   observaciones: string[];
   demo?: boolean;
+  pendiente?: boolean;        // guardada en el celular sin señal: falta enviarla
 }
 
 export type TipoAlerta =
@@ -277,6 +278,7 @@ export interface PerfilTrabajador {
   marcas_hoy: Marcacion[];
   avances_hoy: Avance[];
   config: Config;
+  sin_senal_desde?: string;   // se abrió sin señal con los datos guardados en el celular a esta hora
 }
 
 export interface CapturaFacial {

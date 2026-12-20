@@ -171,6 +171,7 @@ export function crearApiLocal(): Api {
 
     async marcasRechazadas() { return []; },
     async descartarMarcaRechazada() { /* en modo local no hay cola */ },
+    async olvidarPerfilGuardado() { /* en modo local todo está en el celular */ },
     async pendientesSinConexion() { return 0; },
     async enviarPendientes() { return 0; },
 

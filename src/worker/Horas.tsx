@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CloudOff } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AprobacionHE, Marcacion, PerfilTrabajador } from '../lib/types';
 import { estadoHE, pagoExtra, resumenes } from '../lib/horas';
@@ -11,10 +11,15 @@ export default function Horas({ perfil }: { perfil: PerfilTrabajador }) {
   const hoy = fechaLima();
   const [lunes, setLunes] = useState(lunesDe(hoy));
   const [datos, setDatos] = useState<{ marcas: Marcacion[]; aprobaciones: AprobacionHE[] } | null>(null);
+  const [sinHistorial, setSinHistorial] = useState(false);
 
   useEffect(() => {
-    api.historial(perfil.trabajador.id, sumarDias(lunesDe(hoy), -28)).then(setDatos).catch(() => setDatos({ marcas: [], aprobaciones: [] }));
-  }, [perfil.trabajador.id, hoy, perfil.marcas_hoy.length]);
+    // Las marcas de hoy guardadas en el celular (por enviar) también suman; sin señal, solo se ve hoy
+    const porEnviar = perfil.marcas_hoy.filter((m) => m.pendiente);
+    api.historial(perfil.trabajador.id, sumarDias(lunesDe(hoy), -28))
+      .then((d) => { setSinHistorial(false); setDatos({ ...d, marcas: [...d.marcas, ...porEnviar.filter((m) => !d.marcas.some((x) => x.id === m.id))] }); })
+      .catch(() => { setSinHistorial(true); setDatos({ marcas: perfil.marcas_hoy, aprobaciones: [] }); });
+  }, [perfil.trabajador.id, perfil.marcas_hoy, hoy]);
 
   const dias = useMemo(() => (datos ? resumenes(datos.marcas, perfil.config, hoy) : []), [datos, perfil.config, hoy]);
   const semana = Array.from({ length: 6 }, (_, i) => sumarDias(lunes, i));
@@ -42,9 +47,11 @@ export default function Horas({ perfil }: { perfil: PerfilTrabajador }) {
         </p>
       )}
 
+      {sinHistorial && <p className="mt-3 flex items-center gap-1.5 rounded-xl bg-acero-100 px-3 py-2 text-xs text-acero-600"><CloudOff size={14} /> Sin señal: solo se ven las marcas de hoy. Lo demás aparece cuando vuelva la conexión.</p>}
+
       {!datos ? <Cargando /> : (
         <div className="mt-4 space-y-2">
-          {semana.filter((f) => f <= hoy).reverse().map((f) => {
+          {semana.filter((f) => f <= hoy && (!sinHistorial || f === hoy)).reverse().map((f) => {
             const d = delaSemana.find((x) => x.fecha === f);
             const he = d && d.extraMin > 0 ? estadoHE(datos.aprobaciones, perfil.trabajador.id, f) : null;
             return (

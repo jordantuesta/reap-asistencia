@@ -89,7 +89,7 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
         ubic_captura: ubicCaptura, ubic_subida: ubicSubida, sin_conexion: false,
       });
       setFlujo({ paso: 'resultado', r, foto: c.foto });
-      if (r.ok) void recargar();
+      if (r.ok || r.motivo === 'en_cola') void recargar();   // la marca guardada en el celular se ve como hecha
     } catch (e) {
       setFlujo({ paso: 'resultado', r: { ok: false, mensaje: 'Error al registrar: ' + String((e as Error)?.message || e) }, foto: c.foto });
     }
@@ -106,6 +106,9 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
           <span className="rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: perfil.empresa.color + '33', color: '#fff', boxShadow: `inset 0 0 0 1px ${perfil.empresa.color}88` }}>
             {perfil.empresa.nombre_corto}
           </span>
+          {perfil.sin_senal_desde && (
+            <span className="flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white/80"><CloudOff size={13} /> Sin señal</span>
+          )}
           {pendientes > 0 && (
             <span className="flex items-center gap-1 rounded-full bg-ambar-500/20 px-2.5 py-1 text-[11px] font-semibold text-ambar-300"><CloudOff size={13} /> {pendientes} por enviar</span>
           )}
@@ -212,7 +215,8 @@ export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { p
                   </div>
                   <div className="flex-1">
                     <p className={`text-sm font-semibold ${m ? 'text-acero-900' : 'text-acero-400'}`}>{NOMBRE_MARCA[tipo]}</p>
-                    {m?.estado === 'observada' && <p className="text-[11px] font-medium text-ambar-600">{m.observaciones[0]}</p>}
+                    {m?.pendiente ? <p className="text-[11px] font-medium text-ambar-600">Guardada en el celular: se enviará sola</p>
+                      : m?.estado === 'observada' && <p className="text-[11px] font-medium text-ambar-600">{m.observaciones[0]}</p>}
                   </div>
                   <p className={`text-sm font-bold tabular ${m ? 'text-acero-900' : 'text-acero-300'}`}>{m ? horaLima(m.hora_marca) : esSiguiente ? 'pendiente' : '--:--'}</p>
                 </li>

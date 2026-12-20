@@ -4,6 +4,7 @@
 // - Si no hay señal, la marca se guarda en el celular y se envía sola al volver la conexión.
 
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { del, get, set } from 'idb-keyval';
 import type { Api, MarcaRechazada, SolicitudFirma } from './tipos';
 import type {
   Adenda, AprobacionHE, Alerta, Avance, Config, Contrato, Empresa, EventoTiempoReal, Marcacion, Obra, PerfilTrabajador,
@@ -14,6 +15,7 @@ import { generarDemo } from '../seed';
 import { fechaLima, isoDesdeLima } from '../tiempo';
 import { codigoAlta, uuid } from '../util';
 import { obtenerUbicacion } from '../geo';
+import { siguienteMarca } from '../horas';
 import { conLimite, crearCola, esRechazoPorDatos, sinSenal, textoError, type EnCola } from './cola';
 
 const COLUMNAS_TRABAJADOR =
@@ -28,6 +30,34 @@ const colaMarcas = crearCola<MarcaConId>('reap-cola-marcas', (x) => {
   return { req: { ...v.req, id: v.req.id || v.id!, sin_conexion: true }, intentos: 0 };
 });
 const colaAvances = crearCola<SolicitudAvance>('reap-cola-avances');
+
+// Último perfil del trabajador: con él la app abre aunque no haya señal. Se borra al salir.
+const CLAVE_PERFIL = 'reap-perfil-trabajador';
+interface PerfilGuardado { clave: string; guardado_at: string; perfil: PerfilTrabajador; }
+
+/** Las marcas que siguen en el celular se muestran como hechas («por enviar»), para que nadie marque dos veces lo mismo.
+ *  El tipo se calcula igual que en app_marcar: la siguiente marca del día, en el orden en que se tomaron. */
+async function conMarcasPorEnviar(perfil: PerfilTrabajador): Promise<PerfilTrabajador> {
+  const hoy = fechaLima();
+  const cola = await colaMarcas.leer().catch(() => [] as EnCola<MarcaConId>[]);
+  const propias = cola
+    .filter((x) => !x.rechazo && x.req.trabajador_id === perfil.trabajador.id && fechaLima(x.req.hora_dispositivo) === hoy && !perfil.marcas_hoy.some((m) => m.id === x.req.id))
+    .sort((a, b) => a.req.hora_dispositivo.localeCompare(b.req.hora_dispositivo));
+  if (!propias.length) return perfil;
+  const marcas = [...perfil.marcas_hoy];
+  for (const { req } of propias) {
+    const tipo = siguienteMarca(marcas);
+    if (!tipo) break;
+    marcas.push({
+      id: req.id, trabajador_id: req.trabajador_id, empresa_id: perfil.trabajador.empresa_id, obra_id: perfil.obra?.id ?? null, tipo,
+      hora_marca: req.hora_dispositivo, hora_servidor: req.hora_dispositivo, hora_dispositivo: req.hora_dispositivo,
+      lat_captura: req.ubic_captura?.lat ?? null, lng_captura: req.ubic_captura?.lng ?? null, prec_captura: req.ubic_captura?.precision ?? null,
+      lat_subida: null, lng_subida: null, prec_subida: null, distancia_m: null, dentro_obra: null, similitud: null, vida: req.captura.vida,
+      foto: null, dispositivo_id: req.dispositivo_id, dispositivo_distinto: false, sin_conexion: true, estado: 'valida', observaciones: [], pendiente: true,
+    });
+  }
+  return { ...perfil, marcas_hoy: marcas };
+}
 
 function dataUrlABlob(dataUrl: string): Blob {
   const [cab, b64] = dataUrl.split(',');
@@ -147,9 +177,26 @@ export function crearApiSupabase(url: string, clave: string): Api {
     },
 
     async perfil(empresaId, dni) {
-      const p = await rpc<PerfilTrabajador | null>('app_perfil', { p_empresa: empresaId, p_dni: dni.trim() });
-      if (!p) return null;
-      return { ...p, config: { ...CONFIG_INICIAL, ...(p.config || {}) } };
+      const clave = `${empresaId}|${dni.trim()}`;
+      let p: PerfilTrabajador | null;
+      try {
+        if (sinSenal()) throw new Error('Sin señal');
+        p = await conLimite(rpc<PerfilTrabajador | null>('app_perfil', { p_empresa: empresaId, p_dni: dni.trim() }), 15000);
+      } catch (e) {
+        if (esRechazoPorDatos(e)) throw e;
+        // Sin señal o el servidor no responde: se abre con lo último guardado en este celular
+        const g = await get<PerfilGuardado>(CLAVE_PERFIL).catch(() => undefined);
+        if (!g || g.clave !== clave) throw e;
+        const deHoy = fechaLima(g.guardado_at) === fechaLima();
+        return conMarcasPorEnviar({
+          ...g.perfil, sin_senal_desde: g.guardado_at,
+          marcas_hoy: deHoy ? g.perfil.marcas_hoy : [], avances_hoy: deHoy ? g.perfil.avances_hoy : [],
+        });
+      }
+      if (!p) { await del(CLAVE_PERFIL).catch(() => {}); return null; }
+      const perfil = { ...p, config: { ...CONFIG_INICIAL, ...(p.config || {}) } };
+      await set(CLAVE_PERFIL, { clave, guardado_at: new Date().toISOString(), perfil } satisfies PerfilGuardado).catch(() => {});
+      return conMarcasPorEnviar(perfil);
     },
 
     async enrolar(trabajadorId, codigo, captura, dispositivoId) {
@@ -190,6 +237,7 @@ export function crearApiSupabase(url: string, clave: string): Api {
     },
 
     async descartarMarcaRechazada(id) { await colaMarcas.quitar(id); },
+    async olvidarPerfilGuardado() { await del(CLAVE_PERFIL); },
 
     async registrarAvance(req) {
       let guardado = true;

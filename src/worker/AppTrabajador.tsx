@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Building2, ChevronRight, ClipboardList, Clock3, Delete, FileSignature, Home, Loader2, ShieldCheck, UserRound } from 'lucide-react';
+import { ArrowLeft, Building2, ChevronRight, ClipboardList, Clock3, CloudOff, Delete, FileSignature, Home, Loader2, ShieldCheck, UserRound } from 'lucide-react';
 import { api } from '../lib/api';
 import type { CapturaFacial, Empresa, PerfilTrabajador } from '../lib/types';
 import { precargarMotor } from '../lib/facial';
@@ -59,20 +59,31 @@ export default function AppTrabajador() {
       } finally { enCurso = false; }
     };
     const vis = () => { if (document.visibilityState === 'visible') { void recargar(); void enviar(); } };
-    window.addEventListener('online', enviar);
+    const alVolverSenal = () => { void recargar(); void enviar(); };
+    window.addEventListener('online', alVolverSenal);
     document.addEventListener('visibilitychange', vis);
     const reintento = setInterval(() => { if (document.visibilityState === 'visible') void enviar(); }, 60000);
     void enviar();
     const id = setInterval(() => void recargar(), 45000);
-    return () => { window.removeEventListener('online', enviar); document.removeEventListener('visibilitychange', vis); clearInterval(id); clearInterval(reintento); };
+    return () => { window.removeEventListener('online', alVolverSenal); document.removeEventListener('visibilitychange', vis); clearInterval(id); clearInterval(reintento); };
   }, [recargar, avisar]);
 
-  const salir = () => { localStorage.removeItem(CLAVE); setSesion(null); setPerfil(null); setPestana('inicio'); };
+  const salir = () => { localStorage.removeItem(CLAVE); void api.olvidarPerfilGuardado().catch(() => {}); setSesion(null); setPerfil(null); setPestana('inicio'); };
 
   if (!sesion) {
     return <Ingreso onIngresar={(s, p) => { localStorage.setItem(CLAVE, JSON.stringify(s)); setSesion(s); setPerfil(p); }} />;
   }
-  if (cargando || !perfil) return <div className="fondo-marca min-h-full"><Cargando texto="Cargando tu información…" className="min-h-screen text-white/70" /></div>;
+  if (cargando) return <div className="fondo-marca min-h-full"><Cargando texto="Cargando tu información…" className="min-h-screen text-white/70" /></div>;
+  if (!perfil) return (
+    // Sin señal y sin datos guardados en este celular (nunca se abrió con señal, o se salió de la cuenta)
+    <div className="fondo-marca safe-top flex min-h-screen flex-col items-center justify-center px-8 text-center text-white">
+      <CloudOff size={44} className="text-ambar-400" />
+      <h1 className="mt-4 text-xl font-extrabold">Sin conexión</h1>
+      <p className="mt-2 text-sm text-white/70">Para marcar sin señal, abre la app una vez con señal en este celular: así guarda tus datos.</p>
+      <Boton className="mt-6 h-12 w-full max-w-xs rounded-2xl" variante="acento" onClick={() => { setCargando(true); void recargar(); }}>Reintentar</Boton>
+      <button className="mt-3 text-xs text-white/50 underline" onClick={salir}>Entrar con otro DNI</button>
+    </div>
+  );
   if (!perfil.trabajador.tiene_rostro) return <Enrolamiento perfil={perfil} onListo={recargar} onSalir={salir} />;
 
   const pendientes = perfil.adendas.filter((a) => a.estado === 'enviada').length;

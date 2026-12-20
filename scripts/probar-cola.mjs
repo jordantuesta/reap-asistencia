@@ -38,10 +38,11 @@ const srv = {
   rpc: 'ok',          // ok | 503 | perdida (la base guarda pero la respuesta no llega) | colgado | lento
   fotoMala: null,     // ruta de foto que el almacenamiento rechaza por pesada (413)
   rostroMalo: false,  // app_marcar responde «el rostro no coincide»
+  perfilNulo: false,  // app_perfil no encuentra al trabajador (lo dieron de baja)
 };
 function reiniciar() {
   srv.marcas.clear(); srv.avances.clear(); srv.fotos.clear(); srv.llamadas.length = 0;
-  srv.rpc = 'ok'; srv.fotoMala = null; srv.rostroMalo = false;
+  srv.rpc = 'ok'; srv.fotoMala = null; srv.rostroMalo = false; srv.perfilNulo = false;
   disco.clear(); conSenal = true; globalThis.__discoLleno = false;
 }
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'Content-Type': 'application/json' } });
@@ -58,6 +59,14 @@ function appMarcar(a) {
   const m = { id: a.p_id || crypto.randomUUID(), trabajador_id: a.p_trabajador, tipo: TIPOS[hechas], foto: a.p_foto, sin_conexion: a.p_sin_conexion, hora_dispositivo: a.p_hora_dispositivo };
   srv.marcas.set(m.id, m);
   return { ok: true, marcacion: m, mensaje: `${m.tipo} registrada` };
+}
+function appPerfil(a) {
+  if (srv.perfilNulo || a.p_dni !== '40000001') return null;
+  return {
+    trabajador: { id: T, empresa_id: 'e1', dni: a.p_dni, nombres: 'Prueba', apellidos: 'Uno', tiene_rostro: true },
+    empresa: { id: 'e1', nombre_corto: 'Empresa' }, obra: { id: 'o1', nombre: 'Obra' }, pareja: null, contrato: null, adendas: [],
+    marcas_hoy: [...srv.marcas.values()].filter((m) => m.trabajador_id === T), avances_hoy: [], config: {},
+  };
 }
 function appAvance(a) {
   if (srv.avances.has(a.p_id)) return { ok: true, repetido: true, avance: srv.avances.get(a.p_id), mensaje: 'ya estaba' };
@@ -81,7 +90,7 @@ globalThis.fetch = async (entrada, init = {}) => {
   if (rpc) {
     const args = JSON.parse(init.body || '{}');
     srv.llamadas.push(rpc[1]);
-    const responder = () => rpc[1] === 'app_marcar' ? appMarcar(args) : rpc[1] === 'app_registrar_avance' ? appAvance(args) : {};
+    const responder = () => rpc[1] === 'app_marcar' ? appMarcar(args) : rpc[1] === 'app_registrar_avance' ? appAvance(args) : rpc[1] === 'app_perfil' ? appPerfil(args) : {};
     if (srv.rpc === '503') return new Response('upstream connect error or disconnect/reset before headers', { status: 503 });
     if (srv.rpc === 'colgado') return new Promise(() => {});
     if (srv.rpc === 'perdida') { responder(); throw new TypeError('Failed to fetch'); }
@@ -245,6 +254,80 @@ await escenario('solo-avances', async () => {
   srv.rpc = 'ok';
   const enviados = await api.enviarPendientes();
   ok(enviados === 1 && srv.avances.size === 1 && cola('reap-cola-avances').length === 0, 'sin marcas pendientes, los avances igual se envían');
+});
+
+// ---------------------------------------------------------------- Abrir la app sin señal
+const abrir = () => api.perfil('e1', '40000001');
+const falla = (p) => p.then(() => false, () => true);
+
+await escenario('abrir-sin-datos', async () => {
+  conSenal = false;
+  ok(await falla(abrir()), 'sin señal y sin datos guardados en el celular: avisa (no se queda cargando)');
+});
+
+await escenario('abrir-sin-senal', async () => {
+  const enLinea = await abrir();
+  ok(enLinea && !enLinea.sin_senal_desde, 'con señal: trae los datos del servidor');
+  conSenal = false;
+  const llamadas = srv.llamadas.length;
+  const p = await abrir();
+  ok(p?.trabajador.id === T && !!p.sin_senal_desde && srv.llamadas.length === llamadas, 'sin señal: abre con los datos guardados en el celular');
+  ok(await falla(api.perfil('e1', '40000002')), 'sin señal, otro DNI: no abre con datos ajenos');
+});
+
+await escenario('abrir-colgado', async () => {
+  await abrir();
+  srv.rpc = 'colgado';
+  const p = await abrir();
+  ok(!!p?.sin_senal_desde, 'servidor colgado: abre con lo guardado en vez de quedarse cargando');
+});
+
+await escenario('por-enviar', async () => {
+  await abrir();
+  conSenal = false;
+  await api.marcar(solicitud());
+  const p1 = await abrir();
+  ok(p1.marcas_hoy.length === 1 && p1.marcas_hoy[0].tipo === 'entrada' && p1.marcas_hoy[0].pendiente, 'la entrada guardada sin señal se ve como hecha («por enviar»)');
+  await api.marcar(solicitud());
+  const p2 = await abrir();
+  ok(p2.marcas_hoy.map((m) => m.tipo).join() === 'entrada,salida_refrigerio', 'la siguiente marca sin señal es la salida a refrigerio, no otra entrada');
+  conSenal = true;
+  await api.enviarPendientes();
+  const p3 = await abrir();
+  ok(p3.marcas_hoy.length === 2 && !p3.marcas_hoy.some((m) => m.pendiente) && [...srv.marcas.values()].map((m) => m.tipo).join() === 'entrada,salida_refrigerio',
+    'al volver la señal quedan las mismas dos marcas, ya enviadas');
+});
+
+await escenario('por-enviar-sin-duplicar', async () => {
+  const s = solicitud();
+  await api.marcar(s);                                               // llega al servidor
+  disco.set('reap-cola-marcas', [{ req: { ...s, sin_conexion: true }, intentos: 0 }]);   // y aún figura en el celular
+  const p = await abrir();
+  ok(p.marcas_hoy.length === 1, 'una marca que ya llegó no se cuenta dos veces');
+});
+
+await escenario('dia-anterior', async () => {
+  await api.marcar(solicitud());
+  await abrir();
+  const g = disco.get('reap-perfil-trabajador');
+  disco.set('reap-perfil-trabajador', { ...g, guardado_at: new Date(Date.now() - 26 * 3600e3).toISOString() });
+  conSenal = false;
+  const p = await abrir();
+  ok(p.marcas_hoy.length === 0, 'datos guardados ayer: hoy empieza sin marcas (no arrastra las de ayer)');
+});
+
+await escenario('salir', async () => {
+  await abrir();
+  conSenal = false;
+  await api.marcar(solicitud());
+  await api.olvidarPerfilGuardado();
+  ok(await falla(abrir()) && cola().length === 1, 'al salir se borran los datos del celular, pero la marca por enviar se queda');
+});
+
+await escenario('baja', async () => {
+  await abrir();
+  srv.perfilNulo = true;
+  ok((await abrir()) === null && !disco.has('reap-perfil-trabajador'), 'si lo dieron de baja, se borran sus datos del celular');
 });
 
 await vite.close();
