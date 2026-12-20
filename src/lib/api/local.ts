@@ -8,7 +8,7 @@ import { CONFIG_INICIAL } from '../types';
 import { generarDemo, EMPRESAS_INICIALES } from '../seed';
 import { fechaLima } from '../tiempo';
 import { codigoAlta, sha256, uuid } from '../util';
-import { procesarFirma, procesarMarca, type BaseLocal } from './logica';
+import { procesarAvance, procesarFirma, procesarMarca, type BaseLocal } from './logica';
 
 const CLAVE = 'reap-asistencia-db-v1';
 const canal = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('reap-asistencia') : null;
@@ -20,7 +20,7 @@ let cola: Promise<unknown> = Promise.resolve();
 function vacia(): BaseLocal {
   return {
     version: 1, demo_fecha: null, config: { ...CONFIG_INICIAL }, empresas: EMPRESAS_INICIALES.map((e) => ({ ...e })),
-    obras: [], trabajadores: [], contratos: [], adendas: [], marcaciones: [], alertas: [], aprobaciones: [],
+    obras: [], trabajadores: [], contratos: [], adendas: [], marcaciones: [], alertas: [], aprobaciones: [], avances: [],
   };
 }
 
@@ -28,7 +28,11 @@ function vacia(): BaseLocal {
 function aplicarDemo(db: BaseLocal) {
   const d = generarDemo();
   for (const e of d.empresas) if (!db.empresas.some((x) => x.id === e.id)) db.empresas.push({ ...e });
-  for (const o of d.obras) if (!db.obras.some((x) => x.id === o.id)) db.obras.push(o);
+  for (const o of d.obras) {
+    const previa = db.obras.find((x) => x.id === o.id);
+    if (!previa) db.obras.push(o);
+    else if (previa.demo && !previa.etapas?.length) previa.etapas = [...o.etapas];
+  }
   for (const t of d.trabajadores) if (!db.trabajadores.some((x) => x.id === t.id)) db.trabajadores.push(t);
   const sinDemo = <T extends { demo?: boolean }>(xs: T[]) => xs.filter((x) => !x.demo);
   db.contratos = [...sinDemo(db.contratos), ...d.contratos.filter((c) => db.trabajadores.some((t) => t.id === c.trabajador_id))];
@@ -36,6 +40,7 @@ function aplicarDemo(db: BaseLocal) {
   db.marcaciones = [...sinDemo(db.marcaciones), ...d.marcaciones];
   db.alertas = [...sinDemo(db.alertas), ...d.alertas];
   db.aprobaciones = [...sinDemo(db.aprobaciones), ...d.aprobaciones];
+  db.avances = [...sinDemo(db.avances || []), ...d.avances];
   db.demo_fecha = fechaLima();
 }
 
@@ -44,6 +49,8 @@ async function cargar(): Promise<BaseLocal> {
   let db = (await get(CLAVE)) as BaseLocal | undefined;
   if (!db) db = vacia();
   db.config = { ...CONFIG_INICIAL, ...db.config };
+  db.avances ??= [];                                   // bases guardadas antes del seguimiento de obras
+  for (const o of db.obras) o.etapas ??= [];
   if (db.demo_fecha !== fechaLima()) {
     aplicarDemo(db);
     await set(CLAVE, db);
@@ -99,6 +106,7 @@ export function crearApiLocal(): Api {
         contrato: db.contratos.find((c) => c.trabajador_id === t.id) || null,
         adendas: db.adendas.filter((a) => a.trabajador_id === t.id),
         marcas_hoy: db.marcaciones.filter((m) => m.trabajador_id === t.id && fechaLima(m.hora_marca) === hoy),
+        avances_hoy: db.avances.filter((a) => a.trabajador_id === t.id && a.fecha === hoy).sort((a, b) => a.creado_at.localeCompare(b.creado_at)),
         config: db.config,
       };
       perfil.trabajador.tiene_rostro = !!t.embedding;
@@ -135,6 +143,7 @@ export function crearApiLocal(): Api {
       return copia({
         marcas: db.marcaciones.filter((m) => m.trabajador_id === trabajadorId && fechaLima(m.hora_marca) >= desde),
         aprobaciones: db.aprobaciones.filter((a) => a.trabajador_id === trabajadorId && a.fecha >= desde),
+        avances: db.avances.filter((a) => a.trabajador_id === trabajadorId && a.fecha >= desde),
       });
     },
 
@@ -154,6 +163,12 @@ export function crearApiLocal(): Api {
       return { ok: r.ok, mensaje: r.mensaje, adenda: r.adenda ? copia(r.adenda) : undefined };
     },
 
+    registrarAvance(req) {
+      return mutar((db) => procesarAvance(db, req), (r) => (r.avance ? { tipo: 'avance', dato: r.avance } : null)).then(copia);
+    },
+    async avancesPendientes() { return []; },
+    async descartarAvancePendiente() { /* en modo local no hay cola */ },
+
     async pendientesSinConexion() { return 0; },
     async enviarPendientes() { return 0; },
 
@@ -172,7 +187,8 @@ export function crearApiLocal(): Api {
       const s: Snapshot = {
         empresas: db.empresas, obras: db.obras, trabajadores: db.trabajadores.map(sinBiometria), contratos: db.contratos,
         adendas: db.adendas, marcaciones: db.marcaciones.filter((m) => fechaLima(m.hora_marca) >= desde),
-        alertas: db.alertas.filter((a) => fechaLima(a.fecha) >= desde), aprobaciones: db.aprobaciones, config: db.config,
+        alertas: db.alertas.filter((a) => fechaLima(a.fecha) >= desde), aprobaciones: db.aprobaciones,
+        avances: db.avances.filter((a) => a.fecha >= desde), config: db.config,
       };
       return copia(s);
     },
@@ -265,6 +281,11 @@ export function crearApiLocal(): Api {
     cargarDemo() { return mutar((db) => { aplicarDemo(db); }, { tipo: 'recarga' }); },
 
     async urlFoto(ruta) { return ruta; },
+
+    async avancesDeObra(obraId) {
+      const db = await cargar();
+      return copia(db.avances.filter((a) => a.obra_id === obraId).sort((a, b) => b.creado_at.localeCompare(a.creado_at)));
+    },
 
     suscribir(cb) { oyentes.add(cb); return () => { oyentes.delete(cb); }; },
   };

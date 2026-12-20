@@ -7,14 +7,15 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { del, get, set } from 'idb-keyval';
 import type { Api, SolicitudFirma } from './tipos';
 import type {
-  Adenda, AprobacionHE, Alerta, Config, Contrato, Empresa, EventoTiempoReal, Marcacion, Obra, PerfilTrabajador,
-  ResultadoMarca, Snapshot, SolicitudMarca, Trabajador,
+  Adenda, AprobacionHE, Alerta, Avance, Config, Contrato, Empresa, EventoTiempoReal, Marcacion, Obra, PerfilTrabajador,
+  ResultadoAvance, ResultadoMarca, Snapshot, SolicitudAvance, SolicitudMarca, Trabajador,
 } from '../types';
 import { CONFIG_INICIAL } from '../types';
 import { generarDemo } from '../seed';
 import { fechaLima, isoDesdeLima } from '../tiempo';
 import { codigoAlta, uuid } from '../util';
 import { obtenerUbicacion } from '../geo';
+import { comoEmisor, conLimite, esRechazoPorDatos, guardarEnCola, leerCola as leerColaAvances, marcarRechazo, quitarDeCola, sumarIntento } from './colaAvances';
 
 const COLUMNAS_TRABAJADOR =
   'id,empresa_id,dni,nombres,apellidos,cargo,telefono,obra_id,pareja_id,remuneracion,codigo_alta,enrolado_at,tiene_rostro,foto_enrolamiento,dispositivo_id,consentimiento_at,activo,demo';
@@ -94,6 +95,50 @@ export function crearApiSupabase(url: string, clave: string): Api {
     return r;
   }
 
+  async function subirFotoEn(ruta: string, dataUrl: string) {
+    const { error } = await conLimite(sb.storage.from('evidencias').upload(ruta, dataUrlABlob(dataUrl), { contentType: 'image/jpeg', upsert: false }), 30000);
+    // Si ya existe, es un reenvío de la misma foto: está bien
+    if (error && !/exist|duplicate/i.test(String(error.message)) && String((error as { statusCode?: string }).statusCode) !== '409') throw error;
+  }
+
+  async function enviarAvance(req: SolicitudAvance, sinConexion: boolean): Promise<ResultadoAvance> {
+    const dia = fechaLima(req.hora_dispositivo);
+    const rutas: string[] = [];
+    for (let i = 0; i < req.fotos.length; i++) {
+      const foto = req.fotos[i];
+      if (!foto.startsWith('data:')) { rutas.push(foto); continue; }
+      const ruta = `avances/${dia}/${req.id}-${i + 1}.jpg`;   // ruta fija: reenviar no duplica la foto
+      await subirFotoEn(ruta, foto);
+      rutas.push(ruta);
+    }
+    return conLimite(rpc<ResultadoAvance>('app_registrar_avance', {
+      p_id: req.id, p_trabajador: req.trabajador_id, p_etapa: req.etapa, p_descripcion: req.descripcion,
+      p_fotos: rutas, p_hora_dispositivo: req.hora_dispositivo,
+      p_lat: req.ubicacion?.lat ?? null, p_lng: req.ubicacion?.lng ?? null, p_prec: req.ubicacion?.precision ?? null,
+      p_sin_conexion: sinConexion,
+    }), 25000);
+  }
+
+  /** Envía los avances guardados en el celular. Devuelve cuántos llegaron. */
+  function enviarAvancesEnCola(): Promise<number> {
+    return comoEmisor(async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
+      let enviados = 0;
+      for (const item of await leerColaAvances()) {
+        if (item.rechazo) continue;
+        try {
+          const r = await enviarAvance(item.req, true);
+          if (r.ok) { await quitarDeCola(item.req.id); enviados++; }
+          else await marcarRechazo(item.req.id, r.mensaje);
+        } catch (e) {
+          if (esRechazoPorDatos(e)) await marcarRechazo(item.req.id, 'El servidor no aceptó este avance: ' + String((e as Error).message || e));
+          else { await sumarIntento(item.req.id); break; }   // sin señal o servidor caído: se reintenta después
+        }
+      }
+      return enviados;
+    });
+  }
+
   const api: Api = {
     modo: 'supabase',
 
@@ -126,11 +171,38 @@ export function crearApiSupabase(url: string, clave: string): Api {
       }
     },
 
-    async pendientesSinConexion() { return (await leerCola()).length; },
+    async registrarAvance(req) {
+      await guardarEnCola(req);   // primero en el celular
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return { ok: true, en_cola: true, mensaje: 'Sin señal: tu avance quedó guardado en el celular y se enviará solo cuando vuelva la conexión.' };
+      }
+      try {
+        const r = await enviarAvance(req, false);
+        await quitarDeCola(req.id);   // llegó, o el servidor dijo que no es válido (el formulario muestra el motivo)
+        return r;
+      } catch (e) {
+        if (esRechazoPorDatos(e)) {
+          await quitarDeCola(req.id);
+          return { ok: false, mensaje: 'El servidor no aceptó el avance: ' + String((e as Error).message || e) };
+        }
+        return { ok: true, en_cola: true, mensaje: 'No hubo respuesta del servidor: tu avance quedó guardado en el celular y se enviará solo.' };
+      }
+    },
+
+    async avancesPendientes(trabajadorId) {
+      return (await leerColaAvances()).filter((x) => x.req.trabajador_id === trabajadorId).map((x) => ({ ...x.req, rechazo: x.rechazo }));
+    },
+
+    async descartarAvancePendiente(id) { await quitarDeCola(id); },
+
+    async pendientesSinConexion() {
+      return (await leerCola()).length + (await leerColaAvances()).filter((x) => !x.rechazo).length;
+    },
 
     async enviarPendientes() {
       const c = await leerCola();
-      if (!c.length || (typeof navigator !== 'undefined' && !navigator.onLine)) return 0;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return 0;
+      if (!c.length) return enviarAvancesEnCola();   // sin marcas pendientes: igual se envían los avances
       let enviados = 0;
       let ubicSubida = null;
       try { ubicSubida = await obtenerUbicacion({ maxEdadMs: 60000, timeoutMs: 8000 }); } catch { /* se envía sin ubicación de subida */ }
@@ -144,7 +216,7 @@ export function crearApiSupabase(url: string, clave: string): Api {
         }
       }
       await guardarCola(resto);
-      return enviados;
+      return enviados + (await enviarAvancesEnCola());
     },
 
     async historial(trabajadorId, desde) {
@@ -177,7 +249,7 @@ export function crearApiSupabase(url: string, clave: string): Api {
 
     async snapshot(desde) {
       const desdeIso = isoDesdeLima(desde, '00:00');
-      const [empresas, obras, trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones, cfg] = await Promise.all([
+      const [empresas, obras, trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones, avances, cfg] = await Promise.all([
         todo<Empresa>('empresas'),
         todo<Obra>('obras'),
         todo<Trabajador>('trabajadores', COLUMNAS_TRABAJADOR),
@@ -186,10 +258,11 @@ export function crearApiSupabase(url: string, clave: string): Api {
         todo<Marcacion>('marcaciones', '*', (q) => q.gte('hora_marca', desdeIso).order('hora_marca')),
         todo<Alerta>('alertas', '*', (q) => q.gte('fecha', desdeIso).order('fecha')),
         todo<AprobacionHE>('aprobaciones'),
+        todo<Avance>('avances', '*', (q) => q.gte('fecha', desde).order('creado_at')),
         sb.from('configuracion').select('datos').eq('id', 1).maybeSingle(),
       ]);
       const config: Config = { ...CONFIG_INICIAL, ...((cfg.data?.datos as Partial<Config>) || {}) };
-      const s: Snapshot = { empresas, obras, trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones, config };
+      const s: Snapshot = { empresas, obras: obras.map((o) => ({ ...o, etapas: o.etapas || [] })), trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones, avances, config };
       return s;
     },
 
@@ -272,8 +345,14 @@ export function crearApiSupabase(url: string, clave: string): Api {
       const chk = (r: { error: unknown }) => { if (r.error) throw r.error; };
       chk(await sb.from('empresas').upsert(d.empresas, { ignoreDuplicates: true }));
       chk(await sb.from('obras').upsert(d.obras, { ignoreDuplicates: true }));
+      // Obras demo creadas antes del seguimiento de obras: ponerles las etapas de ejemplo
+      const { data: obrasDemo } = await sb.from('obras').select('id,etapas').eq('demo', true);
+      for (const o of (obrasDemo || []) as { id: string; etapas: string[] | null }[]) {
+        const plantilla = d.obras.find((x) => x.id === o.id);
+        if (plantilla && !o.etapas?.length) chk(await sb.from('obras').update({ etapas: plantilla.etapas }).eq('id', o.id));
+      }
       chk(await sb.from('trabajadores').upsert(d.trabajadores.map(({ embedding, tiene_rostro, ...r }) => r), { ignoreDuplicates: true }));
-      for (const tabla of ['adendas', 'alertas', 'marcaciones', 'aprobaciones', 'contratos']) {
+      for (const tabla of ['avances', 'adendas', 'alertas', 'marcaciones', 'aprobaciones', 'contratos']) {
         chk(await sb.from(tabla).delete().eq('demo', true));
       }
       const lotes = async (tabla: string, filas: object[]) => {
@@ -287,10 +366,15 @@ export function crearApiSupabase(url: string, clave: string): Api {
       await lotes('adendas', d.adendas.filter((a) => idsContrato.has(a.contrato_id)));
       await lotes('marcaciones', d.marcaciones);
       await lotes('alertas', d.alertas);
+      await lotes('avances', d.avances);
       // Si RR. HH. ya aprobó/rechazó un día, se respeta su decisión
       for (let i = 0; i < d.aprobaciones.length; i += 500) {
         chk(await sb.from('aprobaciones').upsert(d.aprobaciones.slice(i, i + 500), { onConflict: 'trabajador_id,fecha', ignoreDuplicates: true }));
       }
+    },
+
+    async avancesDeObra(obraId) {
+      return todo<Avance>('avances', '*', (q) => q.eq('obra_id', obraId).order('creado_at', { ascending: false }));
     },
 
     async urlFoto(ruta) {
@@ -310,6 +394,7 @@ export function crearApiSupabase(url: string, clave: string): Api {
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'alertas' }, (p) => cb({ tipo: 'alerta', dato: p.new }))
         .on('postgres_changes', { event: '*', schema: 'public', table: 'adendas' }, (p) => cb({ tipo: 'adenda', dato: p.new }))
         .on('postgres_changes', { event: '*', schema: 'public', table: 'trabajadores' }, () => cb({ tipo: 'trabajador' }))
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'avances' }, (p) => cb({ tipo: 'avance', dato: p.new }))
         .subscribe();
       return () => { void sb.removeChannel(ch); };
     },

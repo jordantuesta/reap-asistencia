@@ -75,3 +75,32 @@ export function similitudFacial(a: number[] | null | undefined, b: number[] | nu
   const norm = (1 - Math.sqrt(dist) / 100 - 0.2) / (0.8 - 0.2);
   return Math.round(100 * Math.max(Math.min(norm, 1), 0)) / 100;
 }
+
+/**
+ * Reduce una foto del celular (3–6 MB) a un JPEG de ~150–300 KB para enviarla con poca señal.
+ * Respeta la orientación de la cámara. Lado mayor: `max` píxeles.
+ */
+export async function comprimirImagen(archivo: Blob, max = 1280, calidad = 0.72): Promise<string> {
+  let fuente: ImageBitmap | HTMLImageElement;
+  let ancho: number, alto: number;
+  try {
+    const bmp = await createImageBitmap(archivo, { imageOrientation: 'from-image' });
+    fuente = bmp; ancho = bmp.width; alto = bmp.height;
+  } catch {
+    const url = URL.createObjectURL(archivo);
+    try {
+      const img = new Image();
+      await new Promise<void>((ok, mal) => { img.onload = () => ok(); img.onerror = () => mal(new Error('No se pudo leer la foto.')); img.src = url; });
+      fuente = img; ancho = img.naturalWidth; alto = img.naturalHeight;
+    } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+  }
+  const escala = Math.min(1, max / Math.max(ancho, alto));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(ancho * escala);
+  canvas.height = Math.round(alto * escala);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('No se pudo procesar la foto.');
+  ctx.drawImage(fuente, 0, 0, canvas.width, canvas.height);
+  if ('close' in fuente) fuente.close();
+  return canvas.toDataURL('image/jpeg', calidad);
+}

@@ -42,7 +42,54 @@ export interface Obra {
   lng: number;
   radio_m: number;
   activa: boolean;
+  etapas: string[];          // etapas para el seguimiento de avances (vacío = las de Configuración)
   demo?: boolean;
+}
+
+/** Etapas de ejemplo de una instalación de ascensor, hasta que REAP defina las suyas. */
+export const ETAPAS_EJEMPLO = [
+  'Replanteo', 'Andamiaje', 'Guías (rieles)', 'Cabina y contrapeso', 'Máquina y cables',
+  'Puertas de piso', 'Cableado y control', 'Ajustes y pruebas', 'Entrega',
+];
+
+/** Lo que un técnico registra que avanzó en el día (la carpeta de la obra). */
+export interface Avance {
+  id: string;                // lo crea el celular: reenviarlo no lo duplica
+  trabajador_id: string;
+  empresa_id: string;
+  obra_id: string;
+  fecha: string;             // YYYY-MM-DD (hora de Lima)
+  etapa: string;
+  descripcion: string;
+  fotos: string[];           // rutas en el almacenamiento privado (dataURL en modo local)
+  creado_at: string;         // hora del servidor
+  hora_dispositivo: string;
+  lat: number | null;
+  lng: number | null;
+  prec: number | null;
+  sin_conexion: boolean;
+  demo?: boolean;
+}
+
+export interface SolicitudAvance {
+  id: string;
+  trabajador_id: string;
+  etapa: string;
+  descripcion: string;
+  fotos: string[];           // dataURL JPEG ya comprimidas
+  hora_dispositivo: string;
+  ubicacion: Ubicacion | null;
+}
+
+export interface ResultadoAvance {
+  ok: boolean;
+  mensaje: string;
+  en_cola?: boolean;         // se guardó en el celular y se enviará solo
+  avance?: Avance;
+}
+
+export function etapasDeObra(obra: Pick<Obra, 'etapas'> | null | undefined, cfg: Pick<Config, 'etapas_defecto'>): string[] {
+  return obra?.etapas?.length ? obra.etapas : cfg.etapas_defecto?.length ? cfg.etapas_defecto : ETAPAS_EJEMPLO;
 }
 
 export interface Trabajador {
@@ -185,6 +232,7 @@ export interface Config {
   radio_defecto_m: number;
   mostrar_diagnostico: boolean;
   onedrive_carpeta: string;
+  etapas_defecto: string[];    // etapas que se proponen al crear una obra
 }
 
 export const CONFIG_INICIAL: Config = {
@@ -201,6 +249,7 @@ export const CONFIG_INICIAL: Config = {
   radio_defecto_m: 150,
   mostrar_diagnostico: false,
   onedrive_carpeta: '/REAP Asistencia/{empresa}/{año}/{mes}',
+  etapas_defecto: ETAPAS_EJEMPLO,
 };
 
 /** Todo lo que el panel administrativo necesita en memoria. */
@@ -213,6 +262,7 @@ export interface Snapshot {
   marcaciones: Marcacion[];
   alertas: Alerta[];
   aprobaciones: AprobacionHE[];
+  avances: Avance[];
   config: Config;
 }
 
@@ -225,6 +275,7 @@ export interface PerfilTrabajador {
   contrato: Contrato | null;
   adendas: Adenda[];
   marcas_hoy: Marcacion[];
+  avances_hoy: Avance[];
   config: Config;
 }
 
@@ -264,6 +315,6 @@ export interface ResultadoMarca {
 }
 
 export interface EventoTiempoReal {
-  tipo: 'marcacion' | 'alerta' | 'adenda' | 'trabajador' | 'recarga';
+  tipo: 'marcacion' | 'alerta' | 'adenda' | 'trabajador' | 'avance' | 'recarga';
   dato?: unknown;
 }

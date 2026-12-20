@@ -25,6 +25,8 @@ create table if not exists public.obras (
   activa boolean not null default true,
   demo boolean not null default false
 );
+-- Etapas de la obra para el seguimiento de avances (vacío = se usan las etapas por defecto de Configuración)
+alter table public.obras add column if not exists etapas text[] not null default '{}';
 
 create table if not exists public.trabajadores (
   id uuid primary key default gen_random_uuid(),
@@ -139,6 +141,27 @@ create table if not exists public.aprobaciones (
   unique (trabajador_id, fecha)
 );
 
+-- Seguimiento de obras: lo que cada técnico registra que avanzó en el día (la carpeta de la obra)
+create table if not exists public.avances (
+  id uuid primary key,                       -- lo crea el celular: si se reenvía, no se duplica
+  trabajador_id uuid not null references public.trabajadores(id) on delete cascade,
+  empresa_id uuid not null references public.empresas(id),
+  obra_id uuid not null references public.obras(id),
+  fecha date not null,                       -- día (hora de Lima) al que corresponde el avance
+  etapa text not null,
+  descripcion text not null,
+  fotos text[] not null default '{}',        -- rutas en el almacenamiento privado (evidencias/avances/...)
+  creado_at timestamptz not null default now(),
+  hora_dispositivo timestamptz not null,
+  lat double precision,
+  lng double precision,
+  prec double precision,
+  sin_conexion boolean not null default false,
+  demo boolean not null default false
+);
+create index if not exists avances_obra_fecha_idx on public.avances (obra_id, fecha);
+create index if not exists avances_fecha_idx on public.avances (fecha);
+
 create table if not exists public.configuracion (
   id integer primary key default 1 check (id = 1),
   datos jsonb not null default '{}'
@@ -212,6 +235,8 @@ begin
     'adendas', coalesce((select jsonb_agg(to_jsonb(a) order by a.enviada_at desc) from public.adendas a where a.trabajador_id = t.id), '[]'::jsonb),
     'marcas_hoy', coalesce((select jsonb_agg(to_jsonb(m) order by m.hora_marca) from public.marcaciones m
                              where m.trabajador_id = t.id and fecha_lima(m.hora_marca) = fecha_lima(now())), '[]'::jsonb),
+    'avances_hoy', coalesce((select jsonb_agg(to_jsonb(v) order by v.creado_at) from public.avances v
+                              where v.trabajador_id = t.id and v.fecha = fecha_lima(now())), '[]'::jsonb),
     'config', coalesce((select datos from public.configuracion where id = 1), '{}'::jsonb)
   );
 end;
@@ -384,8 +409,59 @@ as $$
     'marcas', coalesce((select jsonb_agg(to_jsonb(m) order by m.hora_marca) from public.marcaciones m
                         where m.trabajador_id = p_trabajador and fecha_lima(m.hora_marca) >= p_desde), '[]'::jsonb),
     'aprobaciones', coalesce((select jsonb_agg(to_jsonb(a)) from public.aprobaciones a
-                              where a.trabajador_id = p_trabajador and a.fecha >= p_desde), '[]'::jsonb)
+                              where a.trabajador_id = p_trabajador and a.fecha >= p_desde), '[]'::jsonb),
+    'avances', coalesce((select jsonb_agg(to_jsonb(v) order by v.creado_at) from public.avances v
+                         where v.trabajador_id = p_trabajador and v.fecha >= p_desde), '[]'::jsonb)
   );
+$$;
+
+-- El técnico registra su avance del día. p_id lo crea el celular: reenviar el mismo avance no lo duplica.
+create or replace function public.app_registrar_avance(
+  p_id uuid, p_trabajador uuid, p_etapa text, p_descripcion text, p_fotos jsonb, p_hora_dispositivo timestamptz,
+  p_lat double precision, p_lng double precision, p_prec double precision, p_sin_conexion boolean
+)
+returns jsonb
+language plpgsql security definer set search_path = public
+as $$
+declare
+  t public.trabajadores;
+  av public.avances;
+  v_fotos text[];
+  v_hora timestamptz;
+begin
+  select * into av from public.avances where id = p_id;
+  if found then
+    if av.trabajador_id <> p_trabajador then return jsonb_build_object('ok', false, 'mensaje', 'Registro no válido.'); end if;
+    return jsonb_build_object('ok', true, 'repetido', true, 'mensaje', 'El avance ya estaba registrado.', 'avance', to_jsonb(av));
+  end if;
+  select * into t from public.trabajadores where id = p_trabajador and activo;
+  if not found then return jsonb_build_object('ok', false, 'mensaje', 'Trabajador no encontrado o inactivo.'); end if;
+  if t.obra_id is null then
+    return jsonb_build_object('ok', false, 'mensaje', 'No tienes una obra asignada. Pide a RR. HH. que te asigne una.');
+  end if;
+  if length(trim(coalesce(p_etapa, ''))) = 0 or length(p_etapa) > 80 then
+    return jsonb_build_object('ok', false, 'mensaje', 'Elige la etapa de la obra.');
+  end if;
+  if length(trim(coalesce(p_descripcion, ''))) < 5 then
+    return jsonb_build_object('ok', false, 'mensaje', 'Escribe qué se avanzó (al menos unas palabras).');
+  end if;
+  if length(p_descripcion) > 2000 then
+    return jsonb_build_object('ok', false, 'mensaje', 'El texto es muy largo (máximo 2000 caracteres).');
+  end if;
+  v_fotos := coalesce((select array_agg(value) from jsonb_array_elements_text(coalesce(p_fotos, '[]'::jsonb))
+                       where value like 'avances/%'), '{}');
+  if cardinality(v_fotos) > 4 then return jsonb_build_object('ok', false, 'mensaje', 'Máximo 4 fotos por avance.'); end if;
+  -- Sin conexión: cuenta la hora del celular (nunca futura), igual que en las marcas
+  v_hora := case when coalesce(p_sin_conexion, false) and p_hora_dispositivo is not null then least(p_hora_dispositivo, now()) else now() end;
+  insert into public.avances (id, trabajador_id, empresa_id, obra_id, fecha, etapa, descripcion, fotos, hora_dispositivo,
+                              lat, lng, prec, sin_conexion)
+  values (p_id, t.id, t.empresa_id, t.obra_id, fecha_lima(v_hora), trim(p_etapa), trim(p_descripcion), v_fotos,
+          coalesce(p_hora_dispositivo, now()), p_lat, p_lng, p_prec, coalesce(p_sin_conexion, false))
+  on conflict (id) do nothing
+  returning * into av;
+  if av.id is null then select * into av from public.avances where id = p_id; end if;  -- llegó dos veces a la vez
+  return jsonb_build_object('ok', true, 'mensaje', 'Avance registrado.', 'avance', to_jsonb(av));
+end;
 $$;
 
 create or replace function public.app_ver_adenda(p_trabajador uuid, p_adenda uuid)
@@ -443,16 +519,18 @@ grant execute on function public.app_historial(uuid, date) to anon, authenticate
 grant execute on function public.app_ver_adenda(uuid, uuid) to anon, authenticated;
 grant execute on function public.app_firmar_adenda(uuid, uuid, jsonb, double precision, double precision, boolean, text,
   double precision, double precision, text) to anon, authenticated;
+grant execute on function public.app_registrar_avance(uuid, uuid, text, text, jsonb, timestamptz,
+  double precision, double precision, double precision, boolean) to anon, authenticated;
 
 -- ---------------------------------------------------------------- Permisos de la API
 -- Explícitos, por si el proyecto se creó sin "exponer tablas nuevas automáticamente".
 -- El celular (anon) no toca las tablas directamente: solo lee empresas y llama a las funciones app_*.
 grant usage on schema public to anon, authenticated;
 revoke all on public.obras, public.trabajadores, public.contratos, public.adendas, public.marcaciones,
-  public.alertas, public.aprobaciones, public.configuracion from anon;
+  public.alertas, public.aprobaciones, public.configuracion, public.avances from anon;
 grant select on public.empresas to anon;
 grant select, insert, update, delete on public.empresas, public.obras, public.trabajadores, public.contratos,
-  public.adendas, public.marcaciones, public.alertas, public.aprobaciones, public.configuracion to authenticated;
+  public.adendas, public.marcaciones, public.alertas, public.aprobaciones, public.configuracion, public.avances to authenticated;
 
 -- ---------------------------------------------------------------- Seguridad (RLS)
 -- Celular (anon): solo puede leer la lista de empresas y llamar a las funciones app_*.
@@ -466,6 +544,7 @@ alter table public.marcaciones enable row level security;
 alter table public.alertas enable row level security;
 alter table public.aprobaciones enable row level security;
 alter table public.configuracion enable row level security;
+alter table public.avances enable row level security;
 
 drop policy if exists "empresas lectura" on public.empresas;
 create policy "empresas lectura" on public.empresas for select to anon, authenticated using (true);
@@ -473,7 +552,7 @@ create policy "empresas lectura" on public.empresas for select to anon, authenti
 do $$
 declare tabla text;
 begin
-  foreach tabla in array array['empresas', 'obras', 'trabajadores', 'contratos', 'adendas', 'marcaciones', 'alertas', 'aprobaciones', 'configuracion'] loop
+  foreach tabla in array array['empresas', 'obras', 'trabajadores', 'contratos', 'adendas', 'marcaciones', 'alertas', 'aprobaciones', 'configuracion', 'avances'] loop
     execute format('drop policy if exists "panel acceso total" on public.%I', tabla);
     execute format('create policy "panel acceso total" on public.%I for all to authenticated using (true) with check (true)', tabla);
   end loop;
@@ -490,7 +569,7 @@ create policy "evidencias ver panel" on storage.objects for select to authentica
 do $$
 declare tabla text;
 begin
-  foreach tabla in array array['marcaciones', 'alertas', 'adendas', 'trabajadores'] loop
+  foreach tabla in array array['marcaciones', 'alertas', 'adendas', 'trabajadores', 'avances'] loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tabla);
     exception when duplicate_object then null;

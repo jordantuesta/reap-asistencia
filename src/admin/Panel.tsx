@@ -4,7 +4,7 @@ import {
   Activity, BellRing, Building, Clock4, FileSignature, FileSpreadsheet, HardHat, ListChecks, LogOut, QrCode, Settings, Smartphone, Users,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { Alerta, EventoTiempoReal, Marcacion, Snapshot } from '../lib/types';
+import type { Alerta, Avance, EventoTiempoReal, Marcacion, Snapshot } from '../lib/types';
 import { NOMBRE_ALERTA, NOMBRE_MARCA } from '../lib/types';
 import { fechaLima, horaLima, sumarDias } from '../lib/tiempo';
 import { nombreCorto, pct } from '../lib/util';
@@ -17,6 +17,7 @@ import Alertas from './Alertas';
 import HorasExtra from './HorasExtra';
 import Trabajadores from './Trabajadores';
 import Obras from './Obras';
+import CarpetaObra from './CarpetaObra';
 import Contratos from './Contratos';
 import Reportes from './Reportes';
 import Configuracion from './Configuracion';
@@ -117,6 +118,10 @@ function PanelInterno({ email, onSalir }: { email: string; onSalir: () => void }
         const m = e.dato as Marcacion;
         const obra = snap?.obras.find((o) => o.id === m.obra_id)?.nombre;
         avisar({ tipo: m.estado === 'observada' ? 'info' : 'exito', titulo: `${nombre(m.trabajador_id)} · ${NOMBRE_MARCA[m.tipo]} ${horaLima(m.hora_marca)}`, texto: `${obra || ''} · rostro ${pct(m.similitud)}${m.dentro_obra === false ? ' · FUERA DE OBRA' : ''}`, foto: m.foto });
+      } else if (e.tipo === 'avance' && e.dato) {
+        const a = e.dato as Avance;
+        const obra = snap?.obras.find((o) => o.id === a.obra_id)?.nombre;
+        avisar({ tipo: 'info', titulo: `Nuevo avance · ${nombre(a.trabajador_id)}`, texto: `${obra || ''} · ${a.etapa}: ${a.descripcion.slice(0, 90)}${a.descripcion.length > 90 ? '…' : ''}` });
       } else if (e.tipo === 'adenda' && e.dato && (e.dato as { estado?: string }).estado === 'firmada') {
         avisar({ tipo: 'exito', titulo: 'Adenda firmada', texto: nombre((e.dato as { trabajador_id: string }).trabajador_id) + ' firmó su renovación con reconocimiento facial.' });
       }
@@ -204,6 +209,7 @@ function PanelInterno({ email, onSalir }: { email: string; onSalir: () => void }
               <Route path="contratos" element={<Contratos />} />
               <Route path="trabajadores" element={<Trabajadores />} />
               <Route path="obras" element={<Obras />} />
+              <Route path="obras/:id" element={<CarpetaObra />} />
               <Route path="reportes" element={<Reportes />} />
               <Route path="configuracion" element={<Configuracion />} />
               <Route path="*" element={<EnVivo />} />

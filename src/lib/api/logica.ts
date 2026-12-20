@@ -1,7 +1,7 @@
 // Reglas de negocio del "servidor" para el MODO LOCAL.
 // En modo Supabase estas mismas reglas corren en la base de datos (supabase/schema.sql → app_marcar, etc.).
 
-import type { Adenda, Alerta, Marcacion, ResultadoMarca, Snapshot, SolicitudMarca, TipoAlerta } from '../types';
+import type { Adenda, Alerta, Avance, Marcacion, ResultadoAvance, ResultadoMarca, Snapshot, SolicitudAvance, SolicitudMarca, TipoAlerta } from '../types';
 import { NOMBRE_MARCA, marcaConArticulo } from '../types';
 import { distanciaM } from '../geo';
 import { siguienteMarca } from '../horas';
@@ -122,4 +122,31 @@ export function procesarFirma(db: BaseLocal, req: SolicitudFirma, codigo: string
   const c = db.contratos.find((x) => x.id === a.contrato_id);
   if (c) c.fecha_fin = a.nueva_fecha_fin;
   return { ok: true, mensaje: 'Adenda firmada correctamente.', adenda: a };
+}
+
+/** Misma regla que app_registrar_avance (supabase/schema.sql), para el modo local. */
+export function procesarAvance(db: BaseLocal, req: SolicitudAvance, sinConexion = false): ResultadoAvance {
+  const previo = db.avances.find((a) => a.id === req.id);
+  if (previo) {
+    if (previo.trabajador_id !== req.trabajador_id) return { ok: false, mensaje: 'Registro no válido.' };
+    return { ok: true, mensaje: 'El avance ya estaba registrado.', avance: previo };
+  }
+  const t = db.trabajadores.find((x) => x.id === req.trabajador_id && x.activo);
+  if (!t) return { ok: false, mensaje: 'Trabajador no encontrado o inactivo.' };
+  if (!t.obra_id) return { ok: false, mensaje: 'No tienes una obra asignada. Pide a RR. HH. que te asigne una.' };
+  const etapa = (req.etapa || '').trim();
+  const desc = (req.descripcion || '').trim();
+  if (!etapa || etapa.length > 80) return { ok: false, mensaje: 'Elige la etapa de la obra.' };
+  if (desc.length < 5) return { ok: false, mensaje: 'Escribe qué se avanzó (al menos unas palabras).' };
+  if (desc.length > 2000) return { ok: false, mensaje: 'El texto es muy largo (máximo 2000 caracteres).' };
+  if (req.fotos.length > 4) return { ok: false, mensaje: 'Máximo 4 fotos por avance.' };
+  const ahora = new Date();
+  const hora = sinConexion && req.hora_dispositivo ? new Date(Math.min(Date.parse(req.hora_dispositivo), ahora.getTime())) : ahora;
+  const av: Avance = {
+    id: req.id, trabajador_id: t.id, empresa_id: t.empresa_id, obra_id: t.obra_id, fecha: fechaLima(hora),
+    etapa, descripcion: desc, fotos: [...req.fotos], creado_at: ahora.toISOString(), hora_dispositivo: req.hora_dispositivo || ahora.toISOString(),
+    lat: req.ubicacion?.lat ?? null, lng: req.ubicacion?.lng ?? null, prec: req.ubicacion?.precision ?? null, sin_conexion: sinConexion,
+  };
+  db.avances.push(av);
+  return { ok: true, mensaje: 'Avance registrado.', avance: av };
 }

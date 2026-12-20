@@ -2,7 +2,8 @@
 // y ~3 semanas de marcaciones relativas a la fecha de hoy.
 // Las personas, DNI y obras son inventados. Los nombres de las razones sociales se editan en Configuración.
 
-import type { AprobacionHE, Adenda, Alerta, Contrato, Empresa, Marcacion, Obra, TipoMarca, Trabajador } from './types';
+import type { AprobacionHE, Adenda, Alerta, Avance, Contrato, Empresa, Marcacion, Obra, TipoMarca, Trabajador } from './types';
+import { ETAPAS_EJEMPLO } from './types';
 import { diaSemana, fechaLima, isoDesdeLima, lunesDe, minAHhmm, minutosDelDia, sumarDias } from './tiempo';
 import { uuid } from './util';
 
@@ -29,7 +30,7 @@ export const EMPRESAS_INICIALES: Empresa[] = [
   { id: ID_EMPRESA_2, nombre: 'REAP Servicios Técnicos S.A.C.', nombre_corto: 'REAP Servicios', ruc: '', color: '#D9860B' },
 ];
 
-const OBRAS: Omit<Obra, 'id'>[] = [
+const OBRAS: Omit<Obra, 'id' | 'etapas'>[] = [
   { nombre: 'Edificio Mirador Larco', cliente: 'Inmobiliaria Horizonte', direccion: 'Av. José Larco 1150', distrito: 'Miraflores', lat: -12.12655, lng: -77.03012, radio_m: 150, activa: true },
   { nombre: 'Torre Begonias 450', cliente: 'Grupo Inversiones Andinas', direccion: 'Calle Las Begonias 450', distrito: 'San Isidro', lat: -12.09512, lng: -77.02361, radio_m: 150, activa: true },
   { nombre: 'Residencial Parque Surco', cliente: 'Constructora Pacífico Sur', direccion: 'Av. Caminos del Inca 2300', distrito: 'Santiago de Surco', lat: -12.13862, lng: -76.99451, radio_m: 200, activa: true },
@@ -76,6 +77,7 @@ export interface DatosDemo {
   marcaciones: Marcacion[];
   alertas: Alerta[];
   aprobaciones: AprobacionHE[];
+  avances: Avance[];
 }
 
 function desplazar(lat: number, lng: number, metros: number, rnd: () => number) {
@@ -90,7 +92,7 @@ export function generarDemo(ahora = new Date()): DatosDemo {
   const fijo = prng(20261127);
   const rnd = prng(hashStr(hoy));
 
-  const obras: Obra[] = OBRAS.map((o, i) => ({ ...o, id: idObra(i), demo: true }));
+  const obras: Obra[] = OBRAS.map((o, i) => ({ ...o, etapas: [...ETAPAS_EJEMPLO], id: idObra(i), demo: true }));
 
   const trabajadores: Trabajador[] = PERSONAS.map(([nombres, apellidos, cargo, e, obra, rem, pareja], i) => ({
     id: idTrab(i),
@@ -304,6 +306,49 @@ export function generarDemo(ahora = new Date()): DatosDemo {
     }
   }
 
+  // ---- Avances de obra (seguimiento de obras): el técnico de cada pareja registra lo que avanzó al salir
+  const avances: Avance[] = [];
+  const etapaInicial = [2, 5, 6, 1, 3, 0];   // etapa en la que estaba cada obra hace 3 semanas
+  const TEXTOS: Record<string, string[]> = {
+    'Replanteo': ['Medimos el pozo y verificamos plomadas del piso 1 al {n}.', 'Marcamos los ejes de las guías y revisamos las medidas de fosa y sobrerrecorrido.'],
+    'Andamiaje': ['Armamos el andamio dentro del pozo hasta el piso {n}.', 'Aseguramos plataformas y barandas del andamio en los pisos {a} a {b}.'],
+    'Guías (rieles)': ['Instalamos y aplomamos las guías del piso {a} al {b}.', 'Fijamos los soportes de las guías en los pisos {a} y {b}. Quedan aplomadas.'],
+    'Cabina y contrapeso': ['Armamos el bastidor de la cabina y montamos el piso.', 'Colocamos el marco del contrapeso y cargamos las pesas.'],
+    'Máquina y cables': ['Montamos la máquina de tracción en la sala de máquinas.', 'Pasamos los cables de tracción y ajustamos los tensores.'],
+    'Puertas de piso': ['Instalamos marcos y puertas de piso en los niveles {a} a {b}.', 'Regulamos cierres y enclavamientos de las puertas del piso {a}.'],
+    'Cableado y control': ['Tendimos el cable viajero y cableamos el tablero de control.', 'Conectamos las botoneras de piso y la señalización de los pisos {a} a {b}.'],
+    'Ajustes y pruebas': ['Hicimos pruebas de nivelación y ajustamos la velocidad.', 'Probamos frenos, limitador de velocidad y paracaídas. Todo conforme.'],
+    'Entrega': ['Limpieza final del pozo y revisión con el supervisor del cliente.', 'Pruebas finales con el cliente y entrega de la documentación.'],
+  };
+  const salidas = marcaciones.filter((m) => m.tipo === 'salida').sort((a, b) => a.hora_marca.localeCompare(b.hora_marca));
+  const diasObra = new Map<string, string[]>();
+  for (const m of salidas) {
+    const lista = diasObra.get(m.obra_id!) || [];
+    const fecha = fechaLima(m.hora_marca);
+    if (!lista.includes(fecha)) lista.push(fecha);
+    diasObra.set(m.obra_id!, lista);
+  }
+  for (const m of salidas) {
+    const i = trabajadores.findIndex((x) => x.id === m.trabajador_id);
+    const pareja = PERSONAS[i][6];
+    if (pareja == null) continue;                       // los supervisores no registran avances en la demo
+    const esTecnico = i < pareja;                       // en cada pareja, el técnico va primero en la lista
+    if (rnd() > (esTecnico ? 0.88 : 0.22)) continue;
+    const fecha = fechaLima(m.hora_marca);
+    const k = (diasObra.get(m.obra_id!) || []).indexOf(fecha);
+    const etapa = ETAPAS_EJEMPLO[Math.min(ETAPAS_EJEMPLO.length - 1, etapaInicial[PERSONAS[i][4]] + Math.floor(k / 4))];
+    const opciones = TEXTOS[etapa];
+    const a = 2 + Math.floor(rnd() * 8);
+    const descripcion = opciones[Math.floor(rnd() * opciones.length)]
+      .replace('{a}', String(a)).replace('{b}', String(a + 1 + Math.floor(rnd() * 4))).replace('{n}', String(8 + Math.floor(rnd() * 10)));
+    const creado = new Date(Date.parse(m.hora_marca) + (60 + rnd() * 240) * 1000).toISOString();
+    avances.push({
+      id: uuid(), trabajador_id: m.trabajador_id, empresa_id: m.empresa_id, obra_id: m.obra_id!, fecha, etapa, descripcion,
+      fotos: [], creado_at: creado, hora_dispositivo: creado, lat: m.lat_captura, lng: m.lng_captura, prec: m.prec_captura,
+      sin_conexion: false, demo: true,
+    });
+  }
+
   // ---- Aprobaciones de horas extra (semanas anteriores ya resueltas; la semana actual queda pendiente)
   const fechasPasadas = new Set<string>();
   for (const m of marcaciones) {
@@ -318,5 +363,5 @@ export function generarDemo(ahora = new Date()): DatosDemo {
     });
   }
 
-  return { empresas: EMPRESAS_INICIALES, obras, trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones };
+  return { empresas: EMPRESAS_INICIALES, obras, trabajadores, contratos, adendas, marcaciones, alertas, aprobaciones, avances };
 }

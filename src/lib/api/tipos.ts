@@ -1,6 +1,6 @@
 import type {
-  Adenda, AprobacionHE, Alerta, CapturaFacial, Config, Empresa, EventoTiempoReal, Marcacion, Obra,
-  PerfilTrabajador, ResultadoMarca, Snapshot, SolicitudMarca, Trabajador, Contrato, Ubicacion,
+  Adenda, AprobacionHE, Alerta, Avance, CapturaFacial, Config, Empresa, EventoTiempoReal, Marcacion, Obra,
+  PerfilTrabajador, ResultadoAvance, ResultadoMarca, Snapshot, SolicitudAvance, SolicitudMarca, Trabajador, Contrato, Ubicacion,
 } from '../types';
 
 export interface ResultadoSimple { ok: boolean; mensaje: string; }
@@ -22,9 +22,15 @@ export interface Api {
   perfil(empresaId: string, dni: string): Promise<PerfilTrabajador | null>;
   enrolar(trabajadorId: string, codigo: string, captura: CapturaFacial, dispositivoId: string): Promise<ResultadoSimple>;
   marcar(req: SolicitudMarca): Promise<ResultadoMarca>;
-  historial(trabajadorId: string, desde: string): Promise<{ marcas: Marcacion[]; aprobaciones: AprobacionHE[] }>;
+  historial(trabajadorId: string, desde: string): Promise<{ marcas: Marcacion[]; aprobaciones: AprobacionHE[]; avances: Avance[] }>;
   verAdenda(trabajadorId: string, adendaId: string): Promise<void>;
   firmarAdenda(req: SolicitudFirma): Promise<ResultadoSimple & { adenda?: Adenda }>;
+  /** Avance del día. Primero se guarda en el celular y después se envía: no se pierde si falla la señal o el servidor. */
+  registrarAvance(req: SolicitudAvance): Promise<ResultadoAvance>;
+  /** Avances guardados en el celular que aún no llegan al servidor (solo los del trabajador indicado).
+   *  `rechazo` = el servidor dijo que no son válidos: no se reenvían solos, el trabajador los corrige o descarta. */
+  avancesPendientes(trabajadorId: string): Promise<(SolicitudAvance & { rechazo?: string })[]>;
+  descartarAvancePendiente(id: string): Promise<void>;
   pendientesSinConexion(): Promise<number>;
   enviarPendientes(): Promise<number>;
 
@@ -43,6 +49,8 @@ export interface Api {
   resolverHorasExtra(items: { trabajador_id: string; fecha: string }[], estado: AprobacionHE['estado']): Promise<void>;
   cargarDemo(): Promise<void>;
   urlFoto(ruta: string | null): Promise<string | null>;
+  /** Todo el historial de avances de una obra (la carpeta de la obra). */
+  avancesDeObra(obraId: string): Promise<Avance[]>;
 
   // ---------- Tiempo real
   suscribir(cb: (e: EventoTiempoReal) => void): () => void;

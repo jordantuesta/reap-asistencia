@@ -119,3 +119,65 @@ export async function exportarAsistencia(o: Opciones) {
 }
 
 function round2(n: number) { return Math.round(n * 100) / 100; }
+
+/** Carpeta de una obra en Excel: todos los avances (uno por fila) y un resumen por etapa. */
+export async function exportarAvances(o: {
+  obra: Obra;
+  avances: import('./types').Avance[];
+  trabajadores: Map<string, Trabajador>;
+  empresas: Map<string, Empresa>;
+  etapas: string[];
+}) {
+  const ExcelJS = (await import('exceljs')).default;
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'REAP Asistencia';
+  wb.created = new Date();
+  const lista = [...o.avances].sort((a, b) => a.creado_at.localeCompare(b.creado_at));
+
+  const ws = wb.addWorksheet('Avances', { views: [{ state: 'frozen', ySplit: 4 }] });
+  ws.getCell('A1').value = `Seguimiento de obra · ${o.obra.nombre}`;
+  ws.getCell('A1').font = { bold: true, size: 14, color: { argb: AZUL } };
+  ws.getCell('A2').value = `${o.obra.direccion}${o.obra.distrito ? ', ' + o.obra.distrito : ''}${o.obra.cliente ? ' · Cliente: ' + o.obra.cliente : ''}`;
+  ws.getCell('A3').value = `Generado el ${fechaNum(fechaLima())} a las ${horaLima(new Date())}. ${lista.length} avance(s) registrados por los técnicos.`;
+  ws.getCell('A3').font = { italic: true, size: 9, color: { argb: 'FF64748B' } };
+  const cab = ['Fecha', 'Día', 'Hora', 'Etapa', 'Trabajador', 'Cargo', 'Razón social', 'Qué se avanzó', 'Fotos', 'Registro', 'Latitud', 'Longitud'];
+  const fila = ws.getRow(4);
+  cab.forEach((t, i) => {
+    const c = fila.getCell(i + 1);
+    c.value = t;
+    c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: AZUL } };
+    c.alignment = { vertical: 'middle', wrapText: true };
+  });
+  for (const a of lista) {
+    const t = o.trabajadores.get(a.trabajador_id);
+    ws.addRow([
+      fechaNum(a.fecha), nombreDiaCorto(a.fecha), horaLima(a.creado_at), a.etapa,
+      t ? `${t.nombres} ${t.apellidos}` : '—', t?.cargo || '', o.empresas.get(a.empresa_id)?.nombre_corto || '',
+      a.descripcion, a.fotos.length, a.sin_conexion ? 'Sin señal (enviado después)' : 'En línea', a.lat, a.lng,
+    ]).getCell(8).alignment = { wrapText: true, vertical: 'top' };
+  }
+  [12, 6, 8, 20, 28, 22, 18, 60, 7, 22, 12, 12].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+
+  const re = wb.addWorksheet('Por etapa');
+  re.getCell('A1').value = `Avance por etapa · ${o.obra.nombre}`;
+  re.getCell('A1').font = { bold: true, size: 13, color: { argb: AZUL } };
+  const c2 = re.getRow(3);
+  ['Etapa', 'Días con avance', 'Registros', 'Primer día', 'Último día'].forEach((t, i) => {
+    const c = c2.getCell(i + 1);
+    c.value = t;
+    c.font = { bold: true, color: { argb: 'FF0B1A2B' } };
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: AMBAR } };
+  });
+  const etapas = [...o.etapas, ...new Set(lista.map((a) => a.etapa).filter((e) => !o.etapas.includes(e)))];
+  for (const e of etapas) {
+    const de = lista.filter((a) => a.etapa === e);
+    const dias = [...new Set(de.map((a) => a.fecha))].sort();
+    re.addRow([e, dias.length, de.length, dias[0] ? fechaNum(dias[0]) : '—', dias.length ? fechaNum(dias[dias.length - 1]) : '—']);
+  }
+  [26, 16, 12, 14, 14].forEach((w, i) => { re.getColumn(i + 1).width = w; });
+
+  const buf = await wb.xlsx.writeBuffer();
+  const nombre = o.obra.nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  descargar(buf as ArrayBuffer, `REAP_Avances_${nombre}_${fechaLima()}.xlsx`);
+}

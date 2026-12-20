@@ -102,6 +102,36 @@ ok(c2.f === '2027-02-28', 'contrato prorrogado automáticamente');
 r = await rpc('app_perfil', { p_empresa: E, p_dni: '12345678' });
 ok(r.adendas.length === 1 && r.contrato && r.trabajador.tiene_rostro === true, 'perfil refleja contrato, adenda y rostro');
 
+// Seguimiento de obras (avances del día)
+const ID_AV = '11111111-2222-4333-8444-555555555555';
+const avance = (extra = {}) => rpc('app_registrar_avance', {
+  p_id: ID_AV, p_trabajador: t.id, p_etapa: 'Guías (rieles)', p_descripcion: 'Instalamos guías del piso 6 al 9.',
+  p_fotos: JSON.stringify(['avances/2026-12-19/a.jpg', 'marcas/intruso.jpg']), p_hora_dispositivo: new Date().toISOString(),
+  p_lat: -12.1001, p_lng: -77.03, p_prec: 12, p_sin_conexion: false, ...extra,
+});
+r = await avance();
+ok(r.ok && r.avance.etapa === 'Guías (rieles)' && r.avance.obra_id === obra.id, 'avance registrado en la obra del trabajador');
+ok(r.avance.fotos.length === 1 && r.avance.fotos[0].startsWith('avances/'), 'solo se aceptan fotos de la carpeta avances/');
+r = await avance();
+const { rows: [cAv] } = await db.query('select count(*)::int n from avances where id = $1', [ID_AV]);
+ok(r.ok && r.repetido && cAv.n === 1, 'el mismo avance enviado dos veces queda una sola vez');
+r = await avance({ p_id: '11111111-2222-4333-8444-000000000002', p_descripcion: 'ok' });
+ok(!r.ok && /qué se avanzó/.test(r.mensaje), 'avance sin descripción se rechaza');
+r = await avance({ p_id: '11111111-2222-4333-8444-000000000003', p_etapa: '  ' });
+ok(!r.ok && /etapa/.test(r.mensaje), 'avance sin etapa se rechaza');
+const { rows: [sinObra] } = await db.query(`insert into trabajadores (empresa_id, dni, nombres, apellidos) values ($1, '87654321', 'Beto', 'Sinobra') returning id`, [E]);
+r = await avance({ p_id: '11111111-2222-4333-8444-000000000004', p_trabajador: sinObra.id });
+ok(!r.ok && /obra asignada/.test(r.mensaje), 'sin obra asignada no se registra');
+r = await avance({ p_id: '11111111-2222-4333-8444-000000000005', p_trabajador: sinObra.id });
+r = await avance({ p_id: ID_AV, p_trabajador: sinObra.id });
+ok(!r.ok, 'otro trabajador no puede reusar el id de un avance ajeno');
+r = await avance({ p_id: '11111111-2222-4333-8444-000000000006', p_sin_conexion: true, p_hora_dispositivo: '2026-12-01T22:00:00Z' });
+ok(r.ok && r.avance.fecha === '2026-12-01' && r.avance.sin_conexion, 'sin conexión usa el día en que se escribió (hora de Lima)');
+r = await rpc('app_perfil', { p_empresa: E, p_dni: '12345678' });
+ok(Array.isArray(r.avances_hoy) && r.avances_hoy.length === 1, 'app_perfil trae los avances de hoy');
+r = await rpc('app_historial', { p_trabajador: t.id, p_desde: '2020-01-01' });
+ok(Array.isArray(r.avances) && r.avances.length === 2, 'app_historial trae los avances');
+
 // Permisos: el celular (anon) solo ve empresas y usa las funciones; el panel (authenticated) ve todo
 const comoRol = async (rol, consulta) => {
   await db.exec(`set role ${rol}`);
@@ -116,6 +146,10 @@ ok(q.filas?.length === 2, 'anon puede listar las 2 empresas');
 q = await comoRol('anon', `select app_perfil('${E}', '12345678') r`);
 ok(q.filas?.[0]?.r?.trabajador?.nombres === 'Ana', 'anon puede usar app_perfil');
 q = await comoRol('authenticated', 'select id from trabajadores');
-ok(q.filas?.length === 1, 'panel (authenticated) puede leer trabajadores');
+ok(q.filas?.length === 2, 'panel (authenticated) puede leer trabajadores');
+q = await comoRol('anon', 'select id from avances');
+ok(q.error && /permission denied/.test(q.error), 'anon NO puede leer los avances de las obras');
+q = await comoRol('authenticated', 'select id from avances');
+ok(q.filas?.length === 2, 'panel (authenticated) puede leer los avances');
 
 console.log(process.exitCode ? '\nHAY ERRORES' : '\nTODO OK');

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, CloudOff, Coffee, FileSignature, HardHat, Loader2, LogIn, LogOut, MapPin, Navigation, ShieldAlert, Users, UtensilsCrossed, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ClipboardList, CloudOff, Coffee, FileSignature, HardHat, Loader2, LogIn, LogOut, MapPin, Navigation, ShieldAlert, Users, UtensilsCrossed, XCircle } from 'lucide-react';
 import type { Pestana } from './AppTrabajador';
 import { api } from '../lib/api';
 import type { CapturaFacial, PerfilTrabajador, ResultadoMarca, TipoMarca, Ubicacion } from '../lib/types';
@@ -26,7 +26,7 @@ type Flujo =
   | { paso: 'enviando' }
   | { paso: 'resultado'; r: ResultadoMarca; foto: string };
 
-export default function Inicio({ perfil, recargar, irA }: { perfil: PerfilTrabajador; recargar: () => Promise<void> | void; irA: (p: Pestana) => void }) {
+export default function Inicio({ perfil, recargar, irA, onRegistrarAvance }: { perfil: PerfilTrabajador; recargar: () => Promise<void> | void; irA: (p: Pestana) => void; onRegistrarAvance: () => void }) {
   const t = perfil.trabajador;
   const obra = perfil.obra;
   const [ahora, setAhora] = useState(() => new Date());
@@ -45,6 +45,8 @@ export default function Inicio({ perfil, recargar, irA }: { perfil: PerfilTrabaj
   const dentro = dist != null && obra ? dist <= obra.radio_m : null;
   const resumen = useMemo(() => resumirDia(t.id, fechaLima(), marcasHoy, perfil.config, true), [marcasHoy, perfil.config, t.id]);
   const adendaPendiente = perfil.adendas.find((a) => a.estado === 'enviada');
+  // Después de marcar la salida (o desde la tarde), recordar el avance del día si aún no lo registró
+  const pideAvance = !!obra && perfil.avances_hoy.length === 0 && (!!resumen.marcas.salida || (!!resumen.marcas.entrada && ahora.getHours() >= 15));
 
   // Horas trabajadas en curso (si aún no marca salida)
   let enCurso = resumen.trabajadoMin;
@@ -154,6 +156,16 @@ export default function Inicio({ perfil, recargar, irA }: { perfil: PerfilTrabaj
           )}
         </div>
 
+        {pideAvance && (
+          <button onClick={onRegistrarAvance} className="flex w-full items-center gap-3 rounded-2xl bg-white p-4 text-left shadow-sm ring-2 ring-ambar-300">
+            <ClipboardList className="shrink-0 text-ambar-600" />
+            <div className="flex-1">
+              <p className="text-sm font-bold text-acero-900">Registra tu avance de hoy</p>
+              <p className="text-xs text-acero-500">Etapa, qué se avanzó y fotos. Va a la carpeta de la obra.</p>
+            </div>
+          </button>
+        )}
+
         {adendaPendiente && (
           <button onClick={() => irA('contrato')} className="flex w-full items-center gap-3 rounded-2xl bg-ambar-50 p-4 text-left ring-1 ring-ambar-200">
             <FileSignature className="shrink-0 text-ambar-600" />
@@ -222,7 +234,10 @@ export default function Inicio({ perfil, recargar, irA }: { perfil: PerfilTrabaj
       {flujo.paso === 'enviando' && (
         <Capa><Loader2 size={40} className="girar text-ambar-400" /><p className="mt-4 text-lg font-bold">Verificando identidad…</p><p className="mt-1 text-sm text-white/60">Comparando con tu rostro registrado</p></Capa>
       )}
-      {flujo.paso === 'resultado' && <Resultado r={flujo.r} foto={flujo.foto} obraNombre={obra?.nombre} onCerrar={() => setFlujo({ paso: 'nada' })} />}
+      {flujo.paso === 'resultado' && (
+        <Resultado r={flujo.r} foto={flujo.foto} obraNombre={obra?.nombre} onCerrar={() => setFlujo({ paso: 'nada' })}
+          onAvance={flujo.r.ok && flujo.r.marcacion?.tipo === 'salida' && obra && perfil.avances_hoy.length === 0 ? () => { setFlujo({ paso: 'nada' }); onRegistrarAvance(); } : undefined} />
+      )}
     </div>
   );
 }
@@ -231,7 +246,7 @@ function Capa({ children }: { children: React.ReactNode }) {
   return <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-acero-950/95 p-6 text-center text-white">{children}</div>;
 }
 
-function Resultado({ r, foto, obraNombre, onCerrar }: { r: ResultadoMarca; foto: string; obraNombre?: string; onCerrar: () => void }) {
+function Resultado({ r, foto, obraNombre, onCerrar, onAvance }: { r: ResultadoMarca; foto: string; obraNombre?: string; onCerrar: () => void; onAvance?: () => void }) {
   const enCola = r.motivo === 'en_cola';
   const color = r.ok ? '#059669' : enCola ? '#D9860B' : '#DC2626';
   const titulo = r.ok ? '¡Marca registrada!' : enCola ? 'Guardada sin conexión' : r.motivo === 'rostro_no_coincide' ? 'Identidad no verificada' : r.motivo === 'prueba_vida' ? 'Prueba de vida no superada' : r.motivo === 'jornada_completa' ? 'Jornada completa' : 'No se pudo marcar';
@@ -260,8 +275,9 @@ function Resultado({ r, foto, obraNombre, onCerrar }: { r: ResultadoMarca; foto:
           <p className="mt-5 max-w-xs rounded-xl bg-red-50 p-3 text-xs font-medium text-red-700">Se envió una alerta a RR. HH. con la foto, la hora y la ubicación de este intento.</p>
         )}
       </div>
-      <div className="safe-bottom p-5">
-        <Boton className="h-14 w-full rounded-2xl text-base" variante={r.ok ? 'exito' : 'primario'} onClick={onCerrar}>Listo</Boton>
+      <div className="safe-bottom space-y-2 p-5">
+        {onAvance && <Boton className="h-14 w-full rounded-2xl text-base" variante="acento" onClick={onAvance}><ClipboardList size={18} /> Registrar avance del día</Boton>}
+        <Boton className="h-14 w-full rounded-2xl text-base" variante={onAvance ? 'secundario' : r.ok ? 'exito' : 'primario'} onClick={onCerrar}>{onAvance ? 'Ahora no' : 'Listo'}</Boton>
       </div>
     </div>
   );

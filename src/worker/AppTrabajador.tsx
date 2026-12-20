@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Building2, ChevronRight, Clock3, Delete, FileSignature, Home, Loader2, ShieldCheck, UserRound } from 'lucide-react';
+import { ArrowLeft, Building2, ChevronRight, ClipboardList, Clock3, Delete, FileSignature, Home, Loader2, ShieldCheck, UserRound } from 'lucide-react';
 import { api } from '../lib/api';
 import type { CapturaFacial, Empresa, PerfilTrabajador } from '../lib/types';
 import { precargarMotor } from '../lib/facial';
@@ -10,6 +10,7 @@ import Inicio from './Inicio';
 import Horas from './Horas';
 import ContratoTab from './ContratoTab';
 import Perfil from './Perfil';
+import ObraTab from './ObraTab';
 
 interface Sesion { empresaId: string; dni: string; }
 const CLAVE = 'reap-sesion-trabajador';
@@ -18,13 +19,15 @@ function leerSesion(): Sesion | null {
   try { const s = localStorage.getItem(CLAVE); return s ? JSON.parse(s) : null; } catch { return null; }
 }
 
-export type Pestana = 'inicio' | 'horas' | 'contrato' | 'perfil';
+export type Pestana = 'inicio' | 'horas' | 'obra' | 'contrato' | 'perfil';
 
 export default function AppTrabajador() {
   const [sesion, setSesion] = useState<Sesion | null>(leerSesion);
   const [perfil, setPerfil] = useState<PerfilTrabajador | null>(null);
   const [cargando, setCargando] = useState(!!sesion);
   const [pestana, setPestana] = useState<Pestana>('inicio');
+  const [abrirAvance, setAbrirAvance] = useState(false);
+  const alAbrirAvance = useCallback(() => setAbrirAvance(false), []);
   const avisar = useAviso();
 
   useEffect(() => { precargarMotor(); }, []);
@@ -46,16 +49,22 @@ export default function AppTrabajador() {
 
   // Refresca al volver a la app y envía marcas guardadas sin conexión
   useEffect(() => {
+    let enCurso = false;   // un envío a la vez en esta pantalla (señal, volver a la app y el reintento no se cruzan)
     const enviar = async () => {
-      const n = await api.enviarPendientes().catch(() => 0);
-      if (n > 0) { avisar({ tipo: 'exito', titulo: `Se enviaron ${n} marca(s) guardadas sin conexión` }); void recargar(); }
+      if (enCurso) return;
+      enCurso = true;
+      try {
+        const n = await api.enviarPendientes().catch(() => 0);
+        if (n > 0) { avisar({ tipo: 'exito', titulo: `Se enviaron ${n} registro(s) guardados sin conexión` }); void recargar(); }
+      } finally { enCurso = false; }
     };
     const vis = () => { if (document.visibilityState === 'visible') { void recargar(); void enviar(); } };
     window.addEventListener('online', enviar);
     document.addEventListener('visibilitychange', vis);
+    const reintento = setInterval(() => { if (document.visibilityState === 'visible') void enviar(); }, 60000);
     void enviar();
     const id = setInterval(() => void recargar(), 45000);
-    return () => { window.removeEventListener('online', enviar); document.removeEventListener('visibilitychange', vis); clearInterval(id); };
+    return () => { window.removeEventListener('online', enviar); document.removeEventListener('visibilitychange', vis); clearInterval(id); clearInterval(reintento); };
   }, [recargar, avisar]);
 
   const salir = () => { localStorage.removeItem(CLAVE); setSesion(null); setPerfil(null); setPestana('inicio'); };
@@ -71,16 +80,18 @@ export default function AppTrabajador() {
   return (
     <div className="mx-auto flex min-h-full max-w-md flex-col bg-papel">
       <div className="flex-1 pb-24">
-        {pestana === 'inicio' && <Inicio perfil={perfil} recargar={recargar} irA={setPestana} />}
+        {pestana === 'inicio' && <Inicio perfil={perfil} recargar={recargar} irA={setPestana} onRegistrarAvance={() => { setAbrirAvance(true); setPestana('obra'); }} />}
+        {pestana === 'obra' && <ObraTab perfil={perfil} recargar={recargar} abrirAlEntrar={abrirAvance} onAbierto={alAbrirAvance} />}
         {pestana === 'horas' && <Horas perfil={perfil} />}
         {pestana === 'contrato' && <ContratoTab perfil={perfil} recargar={recargar} />}
         {pestana === 'perfil' && <Perfil perfil={perfil} onSalir={salir} />}
       </div>
       <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 mx-auto max-w-md border-t border-acero-100 bg-white/95 backdrop-blur">
-        <div className="grid grid-cols-4">
+        <div className="grid grid-cols-5">
           {([
             ['inicio', 'Marcar', Home],
             ['horas', 'Mis horas', Clock3],
+            ['obra', 'Obra', ClipboardList],
             ['contrato', 'Contrato', FileSignature],
             ['perfil', 'Perfil', UserRound],
           ] as const).map(([k, t, I]) => (
